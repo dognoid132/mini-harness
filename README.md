@@ -1,1 +1,1 @@
-# octopus
+# mini-harness
