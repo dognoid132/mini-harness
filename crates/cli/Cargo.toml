@@ -6,3 +6,4 @@ edition = "2024"
 [dependencies]
 harness_core = { package = "core", version = "0.1.0", path = "../core" }
 clap = { workspace = true, features = ["derive"] }
+tokio = { workspace = true, features = ["rt", "macros", "io-util", "io-std"] }
