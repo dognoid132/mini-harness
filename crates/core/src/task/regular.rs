@@ -1,4 +1,6 @@
-use super::{SessionTask, TaskError, TaskType};
+use std::io;
+
+use super::{SessionTask, TaskType};
 
 pub(crate) struct RegularTask;
 
@@ -7,7 +9,7 @@ impl SessionTask for RegularTask {
         TaskType::Regular
     }
 
-    async fn run(self, _userinput: String) -> Result<(), TaskError> {
+    async fn run(self, _input: String) -> io::Result<()> {
         Ok(())
     }
 }
