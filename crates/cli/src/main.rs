@@ -1,151 +1,210 @@
-use std::{error::Error, io};
-
+use anyhow::Context;
 use clap::{Parser, Subcommand};
-use harness_core::{ClientOp, Event, Handle, SessionId};
+use harness_core::{
+    ClientOp, Event, HarnessError, RoundId, RoundOutcome, SessionHandle, SessionId,
+};
+use std::future::Future;
 use tokio::io::{AsyncBufReadExt, BufReader};
 
-#[derive(Subcommand, Debug)]
-enum Commands {
-    Ask { prompt: String },
-    Delete { session_id: u64 },
+#[derive(Parser)]
+#[command(
+    name = "harness",
+    version,
+    about = "Start an interactive harness session"
+)]
+struct Cli {}
+
+#[derive(Parser)]
+#[command(name = "/", disable_help_subcommand = true)]
+struct LineCommand {
+    #[command(subcommand)]
+    command: Command,
 }
 
-#[derive(Debug, Parser)]
-#[command(name = "mini-harness", version, about = "a mini version of AI harness")]
-struct Cli {
-    #[command(subcommand)]
-    command: Option<Commands>,
-
-    #[arg(long, conflicts_with = "resume")]
-    new: bool,
-
-    /// Resume the latest saved session, or pass --resume=<SESSION_ID>.
-    #[arg(long, num_args = 0..=1, require_equals = true, value_name = "SESSION_ID")]
-    resume: Option<Option<u64>>,
+#[derive(Subcommand)]
+enum Command {
+    Compact,
+    Cancel { round_id: RoundId },
+    Resume { session_id: Option<SessionId> },
+    Delete { session_id: SessionId },
+    Quit,
 }
 
 #[tokio::main(flavor = "current_thread")]
-async fn main() -> Result<(), Box<dyn Error>> {
-    let Cli {
-        command,
-        new,
-        resume,
-    } = Cli::parse();
-    let prompt = match command {
-        Some(Commands::Delete { session_id }) => {
-            if new || resume.is_some() {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    "delete does not accept session startup arguments",
-                )
-                .into());
-            }
-            Handle::delete(SessionId(session_id))?;
-            println!("Deleted session {session_id}");
-            return Ok(());
+async fn main() -> anyhow::Result<()> {
+    Cli::parse();
+    // Open a session when the user first submits work or resumes a saved session.
+    let mut session_handle = None;
+    let repl_result = run_repl(&mut session_handle).await;
+    let shutdown_result = match session_handle {
+        Some(active_session) => shutdown_session(active_session).await,
+        None => Ok(()),
+    };
+    repl_result.and(shutdown_result)
+}
+
+fn current_or_new(slot: &mut Option<SessionHandle>) -> anyhow::Result<&mut SessionHandle> {
+    match slot {
+        Some(session_handle) => Ok(session_handle),
+        None => {
+            let session_handle = SessionHandle::new().context("opening a new session")?;
+            eprintln!("New session {}", session_handle.session_id());
+            Ok(slot.insert(session_handle))
         }
-        Some(Commands::Ask { prompt }) => Some(prompt),
-        None => None,
-    };
-
-    let session_id = resolve_session(resume)?;
-    let mut handle = match session_id {
-        Some(id) => Handle::get(id)?,
-        None => Handle::new()?,
-    };
-    let id = handle.session_id().0;
-    if session_id.is_some() {
-        eprintln!("Resumed session {id}");
-    } else {
-        eprintln!("New session {id}");
     }
-
-    let run_result = match prompt {
-        Some(prompt) => submit(&mut handle, ClientOp::Ask { prompt }).await,
-        None => run_session(&mut handle).await,
-    };
-
-    let finish_result = finish_session(handle).await;
-    run_result?;
-    finish_result
 }
 
-async fn finish_session(mut handle: Handle) -> Result<(), Box<dyn Error>> {
-    let shutdown_result = submit(&mut handle, ClientOp::Shutdown).await;
-    while let Some(event) = handle.next_event().await {
-        print_event(event);
+async fn read_event(slot: &mut Option<SessionHandle>) -> Option<Event> {
+    match slot {
+        Some(session_handle) => session_handle.next_event().await,
+        None => std::future::pending().await,
     }
-    handle.join().await?;
-    shutdown_result?;
-    Ok(())
 }
 
-async fn run_session(handle: &mut Handle) -> io::Result<()> {
-    eprintln!("Type a question or /quit.");
+async fn shutdown_session(mut session_handle: SessionHandle) -> anyhow::Result<()> {
+    let shutdown = submit(&mut session_handle, ClientOp::Shutdown).await;
+    session_handle
+        .join_with_events(print_event)
+        .await
+        .context("joining the session worker")?;
+    shutdown
+}
+
+async fn run_repl(slot: &mut Option<SessionHandle>) -> anyhow::Result<()> {
+    eprintln!("Type a question, /compact, /cancel ID, /resume [ID], /delete ID or /quit.");
     let mut lines = BufReader::new(tokio::io::stdin()).lines();
 
     loop {
         tokio::select! {
-            line = lines.next_line() => {
-                let Some(line) = line? else {
-                    return Ok(());
+            read_result = lines.next_line() => {
+                let Some(line) = read_result.context("reading REPL input")? else { return Ok(()) };
+                let input = line.trim();
+                if input.is_empty() { continue }
+                let Some(command_text) = input.strip_prefix('/') else {
+                    submit(current_or_new(slot)?, ClientOp::Ask { prompt: input.to_owned() }).await?;
+                    continue;
                 };
-                let prompt = line.trim();
-                if prompt == "/quit" {
-                    return Ok(());
-                }
-                if !prompt.is_empty() {
-                    submit(handle, ClientOp::Ask { prompt: prompt.to_owned() }).await?;
+                let parsed = LineCommand::try_parse_from(
+                    std::iter::once("/").chain(command_text.split_whitespace())
+                );
+                let command = match parsed {
+                    Ok(LineCommand { command }) => command,
+                    Err(error) => {
+                        eprint!("{error}");
+                        continue;
+                    }
+                };
+                match command {
+                    Command::Quit => return Ok(()),
+                    Command::Compact => submit(current_or_new(slot)?, ClientOp::Compact).await?,
+                    Command::Cancel { round_id } => match slot.as_mut() {
+                        Some(session_handle) => submit(session_handle, ClientOp::Cancel { round_id }).await?,
+                        None => eprintln!("No active round"),
+                    },
+                    Command::Resume { session_id } => resume(slot, session_id).await?,
+                    Command::Delete { session_id } => {
+                        delete_session(slot.as_ref().map(SessionHandle::session_id), session_id);
+                    }
                 }
             }
-            event = handle.next_event() => {
-                let event = event.ok_or_else(|| {
-                    io::Error::new(io::ErrorKind::BrokenPipe, "session event stream closed")
-                })?;
+            event = read_event(slot) => {
+                let event = event.ok_or(HarnessError::SessionClosed).context("reading session events")?;
                 print_event(event);
             }
         }
     }
 }
 
-async fn submit(handle: &mut Handle, op: ClientOp) -> io::Result<()> {
-    let send = handle.submit(op);
-    tokio::pin!(send);
+fn delete_session(current: Option<SessionId>, target: SessionId) {
+    if current == Some(target) {
+        eprintln!("Cannot delete the current session");
+        return;
+    }
 
-    // Free event buffer space while the worker may be waiting to publish an event.
+    match SessionHandle::delete(target) {
+        Ok(()) => eprintln!("Deleted session {target}"),
+        Err(error) => eprintln!("Delete failed: {error}"),
+    }
+}
+
+async fn resume(slot: &mut Option<SessionHandle>, target: Option<SessionId>) -> anyhow::Result<()> {
+    let current = slot.as_ref().map(SessionHandle::session_id);
+    if let Some(session_handle) = slot.as_mut() {
+        let idle = session_handle.is_idle();
+        if !while_reading_events(session_handle, idle).await? {
+            eprintln!("Session is busy; try /resume after its rounds finish");
+            return Ok(());
+        }
+    }
+    let target_lookup = match (target, current) {
+        (Some(id), _) => Ok(Some(id)),
+        (None, Some(id)) => SessionHandle::latest_except(id),
+        (None, None) => SessionHandle::latest_id(),
+    };
+    let target_id = match target_lookup {
+        Ok(Some(id)) => id,
+        Ok(None) => {
+            eprintln!("No other saved session");
+            return Ok(());
+        }
+        Err(error) => {
+            eprintln!("Resume failed: {error}");
+            return Ok(());
+        }
+    };
+    if current == Some(target_id) {
+        eprintln!("Already in session {target_id}");
+        return Ok(());
+    }
+
+    let new_handle = match SessionHandle::get(target_id) {
+        Ok(session_handle) => session_handle,
+        Err(error) => {
+            eprintln!("Resume failed: {error}");
+            return Ok(());
+        }
+    };
+    if let Some(old_handle) = slot.replace(new_handle) {
+        shutdown_session(old_handle).await?;
+    }
+    eprintln!("Resumed session {target_id}");
+    Ok(())
+}
+
+async fn submit(session_handle: &mut SessionHandle, op: ClientOp) -> anyhow::Result<()> {
+    let send = session_handle.submit(op);
+    while_reading_events(session_handle, send)
+        .await
+        .context("submitting a session operation")?;
+    Ok(())
+}
+
+// Drain the bounded event channel while waiting for a reply so the session loop can keep running.
+async fn while_reading_events<T>(
+    session_handle: &mut SessionHandle,
+    request: impl Future<Output = harness_core::Result<T>>,
+) -> harness_core::Result<T> {
+    tokio::pin!(request);
     loop {
         tokio::select! {
-            result = &mut send => return result,
-            event = handle.next_event() => match event {
+            result = &mut request => return result,
+            event = session_handle.next_event() => match event {
                 Some(event) => print_event(event),
-                None => return send.await,
+                None => return request.await,
             },
         }
     }
 }
 
-// utility functions
-fn resolve_session(resume: Option<Option<u64>>) -> io::Result<Option<SessionId>> {
-    match resume {
-        None => Ok(None),
-        Some(Some(id)) => Ok(Some(SessionId(id))),
-        Some(None) => load_latest_session_id()?
-            .map(Some)
-            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no saved sessions to resume")),
-    }
-}
-
-fn load_latest_session_id() -> io::Result<Option<SessionId>> {
-    Handle::latest_id()
-}
-
 fn print_event(event: Event) {
     match event {
-        Event::InputReceived => println!("received"),
-        Event::TaskStarted => println!("started"),
-        Event::TaskFinished { result } => match result {
-            Ok(reply) => println!("finished: {reply}"),
-            Err(error) => eprintln!("failed: {error}"),
+        Event::Queued(id) => println!("queued {id}"),
+        Event::Started(id) => println!("started {id}"),
+        Event::Finished { id, outcome } => match outcome {
+            RoundOutcome::Completed(reply) => println!("finished {id} {reply}"),
+            RoundOutcome::Cancelled => println!("cancelled {id}"),
+            RoundOutcome::Failed(error) => eprintln!("failed {id} {error}"),
         },
+        Event::CancelRejected(id) => eprintln!("No cancellable active round {id}"),
     }
 }

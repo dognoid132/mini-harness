@@ -1,15 +1,10 @@
-use std::io;
+use super::SessionTask;
+use crate::Result;
 
-use super::{SessionTask, TaskType};
-
-pub(crate) struct RegularTask;
+pub(crate) struct RegularTask(pub(crate) String);
 
 impl SessionTask for RegularTask {
-    fn kind(&self) -> TaskType {
-        TaskType::Regular
-    }
-
-    async fn run(self, _input: String) -> io::Result<()> {
-        Ok(())
+    async fn run(self) -> Result<String> {
+        Ok(format!("mock reply: {}", self.0))
     }
 }
