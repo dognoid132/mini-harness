@@ -13,6 +13,31 @@ pub enum HarnessError {
     #[error("cannot access the Tokio runtime: {0}")]
     Runtime(#[from] TryCurrentError),
 
+    #[error("round exhausted its sampling budget of {limit} steps")]
+    StepBudgetExceeded { limit: usize },
+
+    #[error("set DEEPSEEK_API_KEY to use the DeepSeek model")]
+    MissingDeepSeekApiKey,
+
+    #[error("model request timed out")]
+    ModelTimeout,
+
+    #[error("model request failed: {0}")]
+    ModelTransport(#[source] reqwest::Error),
+
+    #[error("model endpoint returned HTTP {status}")]
+    ModelHttp { status: u16 },
+
+    #[error("invalid model response: {0}")]
+    InvalidModelResponse(&'static str),
+
+    #[error("model response did not complete: {reason}")]
+    ModelFinish { reason: String },
+
+    #[cfg(test)]
+    #[error("mock model script has no response for step {step}")]
+    ModelScriptExhausted { step: usize },
+
     #[error("session is closed")]
     SessionClosed,
 

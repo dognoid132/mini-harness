@@ -4,7 +4,8 @@ use tokio::{sync::mpsc, task::JoinHandle};
 
 use crate::{
     HarnessError, Result,
-    protocol::{ClientOp, Event},
+    model::Model,
+    protocol::{ClientOp, Event, Op},
     round::RoundId,
     session::{Session, SessionId, SessionSpawnArgs, SessionStart, Submission, store},
 };
@@ -25,12 +26,12 @@ struct SessionIO {
 }
 
 impl SessionHandle {
-    pub fn new() -> Result<Self> {
-        Self::open(SessionStart::New)
+    pub fn new(model: Arc<impl Model + 'static>) -> Result<Self> {
+        Self::open(SessionStart::New, model)
     }
 
-    pub fn get(id: SessionId) -> Result<Self> {
-        Self::open(SessionStart::Resume(id))
+    pub fn get(id: SessionId, model: Arc<impl Model + 'static>) -> Result<Self> {
+        Self::open(SessionStart::Resume(id), model)
     }
 
     pub fn latest_id() -> Result<Option<SessionId>> {
@@ -64,10 +65,11 @@ impl SessionHandle {
         self.session_id
     }
 
-    fn open(start: SessionStart) -> Result<Self> {
+    fn open(start: SessionStart, model: Arc<impl Model + 'static>) -> Result<Self> {
         let (tx_submission, rx_submission) = mpsc::channel(SUBMISSION_CAPACITY);
         let (tx_event, rx_event) = mpsc::channel(EVENT_CAPACITY);
         let (session_id, session, worker) = Session::initialize(SessionSpawnArgs {
+            model,
             start,
             rx_submission,
             tx_event,
@@ -83,14 +85,14 @@ impl SessionHandle {
         })
     }
 
-    /// Returns the queued round ID for Ask and Compact, or None for control operations.
+    /// Returns the queued round ID for Ask and Compact, or None for Cancel and Shutdown.
     /// The caller can keep reading events while the handler acknowledges the request.
     pub fn submit(&self, op: ClientOp) -> impl Future<Output = Result<Option<RoundId>>> + use<> {
         let sender = self.io.tx_submission.clone();
         async move {
             let (reply, receipt) = tokio::sync::oneshot::channel();
             sender
-                .send(Submission::Op { op, reply })
+                .send(Submission::Client { op, reply })
                 .await
                 .map_err(|_| HarnessError::SessionClosed)?;
             receipt.await.map_err(|source| HarnessError::SignalLost {
@@ -98,6 +100,17 @@ impl SessionHandle {
                 source,
             })
         }
+    }
+
+    pub fn submit_round(
+        &self,
+        prompt: String,
+    ) -> impl Future<Output = Result<Option<RoundId>>> + use<> {
+        self.submit(ClientOp::RoundInput { prompt })
+    }
+
+    pub fn submit_op(&self, op: Op) -> impl Future<Output = Result<Option<RoundId>>> + use<> {
+        self.submit(ClientOp::Op(op))
     }
 
     pub async fn next_event(&mut self) -> Option<Event> {

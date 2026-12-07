@@ -1,9 +1,10 @@
 use anyhow::Context;
 use clap::{Parser, Subcommand};
 use harness_core::{
-    ClientOp, Event, HarnessError, RoundId, RoundOutcome, SessionHandle, SessionId,
+    Event, HarnessError, Op, RoundId, RoundOutcome, SessionHandle, SessionId,
+    model::{DeepSeekModel, Model},
 };
-use std::future::Future;
+use std::{env, future::Future, sync::Arc};
 use tokio::io::{AsyncBufReadExt, BufReader};
 
 #[derive(Parser)]
@@ -33,9 +34,13 @@ enum Command {
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> anyhow::Result<()> {
     Cli::parse();
+    let model = Arc::new(
+        DeepSeekModel::new(env::var("DEEPSEEK_API_KEY").ok())
+            .context("initializing the DeepSeek adapter")?,
+    );
     // Open a session when the user first submits work or resumes a saved session.
     let mut session_handle = None;
-    let repl_result = run_repl(&mut session_handle).await;
+    let repl_result = run_repl(&mut session_handle, &model).await;
     let shutdown_result = match session_handle {
         Some(active_session) => shutdown_session(active_session).await,
         None => Ok(()),
@@ -43,11 +48,15 @@ async fn main() -> anyhow::Result<()> {
     repl_result.and(shutdown_result)
 }
 
-fn current_or_new(slot: &mut Option<SessionHandle>) -> anyhow::Result<&mut SessionHandle> {
+fn current_or_new<'a>(
+    slot: &'a mut Option<SessionHandle>,
+    model: &Arc<impl Model + 'static>,
+) -> anyhow::Result<&'a mut SessionHandle> {
     match slot {
         Some(session_handle) => Ok(session_handle),
         None => {
-            let session_handle = SessionHandle::new().context("opening a new session")?;
+            let session_handle =
+                SessionHandle::new(Arc::clone(model)).context("opening a new session")?;
             eprintln!("New session {}", session_handle.session_id());
             Ok(slot.insert(session_handle))
         }
@@ -62,7 +71,7 @@ async fn read_event(slot: &mut Option<SessionHandle>) -> Option<Event> {
 }
 
 async fn shutdown_session(mut session_handle: SessionHandle) -> anyhow::Result<()> {
-    let shutdown = submit(&mut session_handle, ClientOp::Shutdown).await;
+    let shutdown = submit_op(&mut session_handle, Op::Shutdown).await;
     session_handle
         .join_with_events(print_event)
         .await
@@ -70,7 +79,10 @@ async fn shutdown_session(mut session_handle: SessionHandle) -> anyhow::Result<(
     shutdown
 }
 
-async fn run_repl(slot: &mut Option<SessionHandle>) -> anyhow::Result<()> {
+async fn run_repl(
+    slot: &mut Option<SessionHandle>,
+    model: &Arc<impl Model + 'static>,
+) -> anyhow::Result<()> {
     eprintln!("Type a question, /compact, /cancel ID, /resume [ID], /delete ID or /quit.");
     let mut lines = BufReader::new(tokio::io::stdin()).lines();
 
@@ -81,7 +93,11 @@ async fn run_repl(slot: &mut Option<SessionHandle>) -> anyhow::Result<()> {
                 let input = line.trim();
                 if input.is_empty() { continue }
                 let Some(command_text) = input.strip_prefix('/') else {
-                    submit(current_or_new(slot)?, ClientOp::Ask { prompt: input.to_owned() }).await?;
+                    let session_handle = current_or_new(slot, model)?;
+                    let submission = session_handle.submit_round(input.to_owned());
+                    while_reading_events(session_handle, submission)
+                        .await
+                        .context("submitting round input")?;
                     continue;
                 };
                 let parsed = LineCommand::try_parse_from(
@@ -96,12 +112,12 @@ async fn run_repl(slot: &mut Option<SessionHandle>) -> anyhow::Result<()> {
                 };
                 match command {
                     Command::Quit => return Ok(()),
-                    Command::Compact => submit(current_or_new(slot)?, ClientOp::Compact).await?,
+                    Command::Compact => submit_op(current_or_new(slot, model)?, Op::Compact).await?,
                     Command::Cancel { round_id } => match slot.as_mut() {
-                        Some(session_handle) => submit(session_handle, ClientOp::Cancel { round_id }).await?,
+                        Some(session_handle) => submit_op(session_handle, Op::Cancel { round_id }).await?,
                         None => eprintln!("No active round"),
                     },
-                    Command::Resume { session_id } => resume(slot, session_id).await?,
+                    Command::Resume { session_id } => resume(slot, session_id, model).await?,
                     Command::Delete { session_id } => {
                         delete_session(slot.as_ref().map(SessionHandle::session_id), session_id);
                     }
@@ -127,7 +143,11 @@ fn delete_session(current: Option<SessionId>, target: SessionId) {
     }
 }
 
-async fn resume(slot: &mut Option<SessionHandle>, target: Option<SessionId>) -> anyhow::Result<()> {
+async fn resume(
+    slot: &mut Option<SessionHandle>,
+    target: Option<SessionId>,
+    model: &Arc<impl Model + 'static>,
+) -> anyhow::Result<()> {
     let current = slot.as_ref().map(SessionHandle::session_id);
     if let Some(session_handle) = slot.as_mut() {
         let idle = session_handle.is_idle();
@@ -157,7 +177,7 @@ async fn resume(slot: &mut Option<SessionHandle>, target: Option<SessionId>) -> 
         return Ok(());
     }
 
-    let new_handle = match SessionHandle::get(target_id) {
+    let new_handle = match SessionHandle::get(target_id, Arc::clone(model)) {
         Ok(session_handle) => session_handle,
         Err(error) => {
             eprintln!("Resume failed: {error}");
@@ -171,8 +191,8 @@ async fn resume(slot: &mut Option<SessionHandle>, target: Option<SessionId>) -> 
     Ok(())
 }
 
-async fn submit(session_handle: &mut SessionHandle, op: ClientOp) -> anyhow::Result<()> {
-    let send = session_handle.submit(op);
+async fn submit_op(session_handle: &mut SessionHandle, op: Op) -> anyhow::Result<()> {
+    let send = session_handle.submit_op(op);
     while_reading_events(session_handle, send)
         .await
         .context("submitting a session operation")?;

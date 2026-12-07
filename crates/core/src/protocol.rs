@@ -1,7 +1,11 @@
 use crate::round::{RoundId, RoundOutcome};
 
 pub enum ClientOp {
-    Ask { prompt: String },
+    RoundInput { prompt: String },
+    Op(Op),
+}
+
+pub enum Op {
     Compact,
     Cancel { round_id: RoundId },
     Shutdown,

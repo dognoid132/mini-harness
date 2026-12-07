@@ -1,12 +1,13 @@
 use super::*;
 use crate::{
+    model::ScriptedModel,
     round::RoundOutcome,
-    task::{SessionTask, TaskFinished},
+    task::{SessionTask, TaskContext, TaskFinished, TaskOutput},
 };
 
 struct WaitingTask;
 impl SessionTask for WaitingTask {
-    async fn run(self) -> crate::Result<String> {
+    async fn run(self, _context: TaskContext) -> crate::Result<Option<TaskOutput>> {
         std::future::pending().await
     }
 }
@@ -40,4 +41,64 @@ async fn cancellation_and_late_completion_only_affect_their_own_round() {
         ));
         assert!(!session.has_active_round());
     }
+}
+
+#[tokio::test]
+async fn round_input_and_compact_run_in_order_and_only_round_input_writes_history() {
+    use crate::Op;
+    use tokio::sync::oneshot;
+
+    let (events, mut rx_event) = mpsc::channel(16);
+    let session = Arc::new(Session::new(SessionState::default(), events));
+    let (tx, rx) = mpsc::channel(4);
+    let worker = tokio::spawn(handler::submission_loop(
+        Arc::clone(&session),
+        rx,
+        Arc::new(ScriptedModel::default()),
+    ));
+
+    let mut receipts = Vec::new();
+    for op in [
+        ClientOp::RoundInput {
+            prompt: "first".to_owned(),
+        },
+        ClientOp::Op(Op::Compact),
+        ClientOp::RoundInput {
+            prompt: "second".to_owned(),
+        },
+        ClientOp::Op(Op::Shutdown),
+    ] {
+        let (reply, receipt) = oneshot::channel();
+        assert!(tx.send(Submission::Client { op, reply }).await.is_ok());
+        receipts.push(receipt);
+    }
+
+    let mut round_ids = Vec::new();
+    for receipt in receipts {
+        round_ids.extend(receipt.await.unwrap());
+    }
+    assert_eq!(round_ids.len(), 3);
+    worker.await.unwrap();
+
+    let mut completed = Vec::new();
+    while let Ok(event) = rx_event.try_recv() {
+        if let Event::Finished {
+            id,
+            outcome: RoundOutcome::Completed(_),
+        } = event
+        {
+            completed.push(id);
+        }
+    }
+    assert_eq!(completed, round_ids);
+    let history = session.state.lock().unwrap().history.snapshot();
+    assert_eq!(
+        history.as_slice(),
+        [
+            HistoryItem::User("first".to_owned()),
+            HistoryItem::Assistant("mock reply: first".to_owned()),
+            HistoryItem::User("second".to_owned()),
+            HistoryItem::Assistant("mock reply: second".to_owned()),
+        ],
+    );
 }

@@ -10,12 +10,24 @@ use tokio_util::sync::CancellationToken;
 
 use crate::{
     HarnessError, Result,
+    context_manager::HistoryItem,
     round::{Phase, RoundId, RoundOutcome, RoundState, RunningRound},
     session::Session,
 };
 
 pub(crate) trait SessionTask: Send + Sync + 'static {
-    fn run(self) -> impl Future<Output = Result<String>> + Send;
+    /// Returns no output when the round was cancelled.
+    fn run(self, context: TaskContext) -> impl Future<Output = Result<Option<TaskOutput>>> + Send;
+}
+
+pub(crate) struct TaskContext {
+    pub(crate) session: Arc<Session>,
+    pub(crate) round_id: RoundId,
+}
+
+pub(crate) struct TaskOutput {
+    pub(crate) reply: String,
+    pub(crate) history: Vec<HistoryItem>,
 }
 
 pub(crate) struct RunningTask {
@@ -43,24 +55,29 @@ impl Session {
         let (start, started) = oneshot::channel();
         let cancel = CancellationToken::new();
         let execution_cancel = cancel.clone();
+        let context = TaskContext {
+            session: Arc::clone(self),
+            round_id: id.clone(),
+        };
         let execution = tokio::spawn(async move {
             started.await.map_err(|source| HarnessError::SignalLost {
                 operation: "the round was started",
                 source,
             })?;
             tokio::select! {
-                result = task.run() => result.map(RoundOutcome::Completed),
-                _ = execution_cancel.cancelled() => Ok(RoundOutcome::Cancelled),
+                result = task.run(context) => result,
+                _ = execution_cancel.cancelled() => Ok(None),
             }
         });
 
         let session = Arc::clone(self);
         let supervised_id = id.clone();
         let supervisor = tokio::spawn(async move {
-            let outcome = match execution.await {
-                Ok(Ok(outcome)) => outcome,
-                Ok(Err(err)) => RoundOutcome::Failed(err),
-                Err(err) => RoundOutcome::Failed(err.into()),
+            let (outcome, history) = match execution.await {
+                Ok(Ok(Some(output))) => (RoundOutcome::Completed(output.reply), output.history),
+                Ok(Ok(None)) => (RoundOutcome::Cancelled, Vec::new()),
+                Ok(Err(err)) => (RoundOutcome::Failed(err), Vec::new()),
+                Err(err) => (RoundOutcome::Failed(err.into()), Vec::new()),
             };
             let outcome = {
                 let mut active = session
@@ -78,6 +95,10 @@ impl Session {
                     outcome
                 }
             };
+            // Once the result is sealed, record history before the next round can start.
+            if matches!(outcome, RoundOutcome::Completed(_)) && !history.is_empty() {
+                session.record_history(history);
+            }
             let _ = tx_finished.send(outcome);
         });
         *active = Some(RunningRound {

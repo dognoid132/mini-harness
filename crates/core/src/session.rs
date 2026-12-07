@@ -6,8 +6,10 @@ use std::{
 use tokio::{runtime::Handle as RuntimeHandle, sync::mpsc, task::JoinHandle};
 
 use crate::{
+    context_manager::{ContextManager, HistoryItem},
+    model::Model,
     protocol::{ClientOp, Event},
-    round::{RoundId, RunningRound},
+    round::{Phase, RoundId, RunningRound},
 };
 
 mod handler;
@@ -39,11 +41,11 @@ impl FromStr for SessionId {
 pub(crate) struct Session {
     pub(crate) active_round: Mutex<Option<RunningRound>>,
     tx_event: mpsc::Sender<Event>,
-    _state: Mutex<SessionState>,
+    state: Mutex<SessionState>,
 }
 
 pub(crate) enum Submission {
-    Op {
+    Client {
         op: ClientOp,
         reply: tokio::sync::oneshot::Sender<Option<RoundId>>,
     },
@@ -51,14 +53,17 @@ pub(crate) enum Submission {
 }
 
 #[derive(Default)]
-pub(crate) struct SessionState {}
+pub(crate) struct SessionState {
+    history: ContextManager,
+}
 
 pub(crate) enum SessionStart {
     New,
     Resume(SessionId),
 }
 
-pub(crate) struct SessionSpawnArgs {
+pub(crate) struct SessionSpawnArgs<M> {
+    pub(crate) model: Arc<M>,
     pub(crate) start: SessionStart,
     pub(crate) rx_submission: mpsc::Receiver<Submission>,
     pub(crate) tx_event: mpsc::Sender<Event>,
@@ -66,10 +71,11 @@ pub(crate) struct SessionSpawnArgs {
 
 impl Session {
     pub(crate) fn initialize(
-        args: SessionSpawnArgs,
+        args: SessionSpawnArgs<impl Model + 'static>,
     ) -> crate::Result<(SessionId, Arc<Self>, JoinHandle<()>)> {
         let runtime = RuntimeHandle::try_current()?;
         let SessionSpawnArgs {
+            model,
             start,
             rx_submission,
             tx_event,
@@ -82,6 +88,7 @@ impl Session {
         let worker = runtime.spawn(handler::submission_loop(
             Arc::clone(&session),
             rx_submission,
+            model,
         ));
         Ok((id, session, worker))
     }
@@ -90,7 +97,7 @@ impl Session {
         Self {
             active_round: Mutex::new(None),
             tx_event,
-            _state: Mutex::new(state),
+            state: Mutex::new(state),
         }
     }
 
@@ -101,6 +108,42 @@ impl Session {
             .is_some()
     }
 
+    pub(crate) fn history_snapshot(&self) -> Arc<Vec<HistoryItem>> {
+        self.state
+            .lock()
+            .expect("session state mutex poisoned")
+            .history
+            .snapshot()
+    }
+
+    pub(crate) fn record_active_round_history(
+        &self,
+        id: &RoundId,
+        items: impl IntoIterator<Item = HistoryItem>,
+    ) -> bool {
+        // Take the active round lock first so cancellation and history writes are ordered.
+        let active = self
+            .active_round
+            .lock()
+            .expect("active round mutex poisoned");
+        if !active
+            .as_ref()
+            .is_some_and(|round| &round.state.id == id && round.state.phase == Phase::Running)
+        {
+            return false;
+        }
+        self.record_history(items);
+        true
+    }
+
+    pub(crate) fn record_history(&self, items: impl IntoIterator<Item = HistoryItem>) {
+        self.state
+            .lock()
+            .expect("session state mutex poisoned")
+            .history
+            .append_items(items);
+    }
+
     async fn emit(&self, event: Event) {
         let _ = self.tx_event.send(event).await;
     }
@@ -108,3 +151,6 @@ impl Session {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod round_tests;
