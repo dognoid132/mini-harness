@@ -3,10 +3,10 @@ use std::{
     fs::{self, OpenOptions},
     io,
     path::{Path, PathBuf},
-    time::{SystemTime, UNIX_EPOCH},
+    time::UNIX_EPOCH,
 };
 
-use crate::protocol::SessionId;
+use super::{SessionId, SessionState};
 
 const SUFFIX: &str = ".session";
 
@@ -17,35 +17,28 @@ fn directory() -> PathBuf {
 }
 
 fn record_path(directory: &Path, id: SessionId) -> PathBuf {
-    directory.join(format!("{}{SUFFIX}", id.0))
+    directory.join(format!("{id}{SUFFIX}"))
 }
 
 pub(crate) fn create() -> io::Result<SessionId> {
     let dir = directory();
     fs::create_dir_all(&dir)?;
-    let now = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_err(io::Error::other)?;
-    let mut id = u64::try_from(now.as_millis()).map_err(io::Error::other)?;
-
     loop {
-        let path = record_path(&dir, SessionId(id));
+        let id = SessionId::new();
+        let path = record_path(&dir, id);
         match OpenOptions::new().write(true).create_new(true).open(path) {
-            Ok(_) => return Ok(SessionId(id)),
-            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
-                id = id
-                    .checked_add(1)
-                    .ok_or_else(|| io::Error::other("session IDs exhausted"))?;
-            }
+            Ok(_) => return Ok(id),
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
             Err(error) => return Err(error),
         }
     }
 }
 
-pub(crate) fn ensure_exists(id: SessionId) -> io::Result<()> {
+pub(crate) fn load_state(id: SessionId) -> io::Result<SessionState> {
     let path = record_path(&directory(), id);
     if fs::metadata(&path)?.is_file() {
-        Ok(())
+        // The session record currently stores only the identity in its filename.
+        Ok(SessionState::default())
     } else {
         Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -54,7 +47,7 @@ pub(crate) fn ensure_exists(id: SessionId) -> io::Result<()> {
     }
 }
 
-pub(crate) fn latest_id() -> io::Result<Option<SessionId>> {
+pub(crate) fn latest_id(exclude: Option<SessionId>) -> io::Result<Option<SessionId>> {
     let entries = match fs::read_dir(directory()) {
         Ok(entries) => entries,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
@@ -69,12 +62,24 @@ pub(crate) fn latest_id() -> io::Result<Option<SessionId>> {
                 .file_name()
                 .to_str()
                 .and_then(|name| name.strip_suffix(SUFFIX))
-                .and_then(|value| value.parse::<u64>().ok())
+                .and_then(|value| value.parse::<SessionId>().ok())
+            && Some(id) != exclude
         {
-            latest = latest.max(Some(id));
+            let millis = if let Some(timestamp) = id.0.get_timestamp() {
+                let (seconds, nanos) = timestamp.to_unix();
+                u128::from(seconds) * 1000 + u128::from(nanos / 1_000_000)
+            } else {
+                entry
+                    .metadata()?
+                    .modified()?
+                    .duration_since(UNIX_EPOCH)
+                    .map_err(io::Error::other)?
+                    .as_millis()
+            };
+            latest = latest.max(Some((millis, id.0)));
         }
     }
-    Ok(latest.map(SessionId))
+    Ok(latest.map(|(_, uuid)| SessionId(uuid)))
 }
 
 pub(crate) fn delete(id: SessionId) -> io::Result<()> {

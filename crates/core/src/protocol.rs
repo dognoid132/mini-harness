@@ -1,13 +1,19 @@
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct SessionId(pub u64);
+use crate::round::{RoundId, RoundOutcome};
 
 pub enum ClientOp {
-    Ask { prompt: String },
+    RoundInput { prompt: String },
+    Op(Op),
+}
+
+pub enum Op {
+    Compact,
+    Cancel { round_id: RoundId },
     Shutdown,
 }
 
 pub enum Event {
-    InputReceived,
-    TaskStarted,
-    TaskFinished { result: Result<String, String> },
+    Queued(RoundId),
+    Started(RoundId),
+    Finished { id: RoundId, outcome: RoundOutcome },
+    CancelRejected(RoundId),
 }
