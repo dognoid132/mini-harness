@@ -10,6 +10,7 @@ use crate::{
     model::Model,
     protocol::{ClientOp, Event},
     round::{Phase, RoundId, RunningRound},
+    tools::ToolSetup,
 };
 
 mod handler;
@@ -64,6 +65,7 @@ pub(crate) enum SessionStart {
 
 pub(crate) struct SessionSpawnArgs<M> {
     pub(crate) model: Arc<M>,
+    pub(crate) tools: Arc<ToolSetup>,
     pub(crate) start: SessionStart,
     pub(crate) rx_submission: mpsc::Receiver<Submission>,
     pub(crate) tx_event: mpsc::Sender<Event>,
@@ -76,6 +78,7 @@ impl Session {
         let runtime = RuntimeHandle::try_current()?;
         let SessionSpawnArgs {
             model,
+            tools,
             start,
             rx_submission,
             tx_event,
@@ -89,6 +92,7 @@ impl Session {
             Arc::clone(&session),
             rx_submission,
             model,
+            tools,
         ));
         Ok((id, session, worker))
     }

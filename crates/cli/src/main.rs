@@ -3,6 +3,7 @@ use clap::{Parser, Subcommand};
 use harness_core::{
     Event, HarnessError, Op, RoundId, RoundOutcome, SessionHandle, SessionId,
     model::{DeepSeekModel, Model},
+    tools::{EchoTool, ToolCatalog, ToolSettings, ToolSetup},
 };
 use std::{env, future::Future, sync::Arc};
 use tokio::io::{AsyncBufReadExt, BufReader};
@@ -38,9 +39,20 @@ async fn main() -> anyhow::Result<()> {
         DeepSeekModel::new(env::var("DEEPSEEK_API_KEY").ok())
             .context("initializing the DeepSeek adapter")?,
     );
+    let mut catalog = ToolCatalog::default();
+    catalog
+        .register(EchoTool)
+        .context("registering built-in tools")?;
+    let tools = Arc::new(ToolSetup::new(
+        catalog,
+        ToolSettings {
+            supports_tool_calls: true,
+            allowed_tools: None,
+        },
+    ));
     // Open a session when the user first submits work or resumes a saved session.
     let mut session_handle = None;
-    let repl_result = run_repl(&mut session_handle, &model).await;
+    let repl_result = run_repl(&mut session_handle, &model, &tools).await;
     let shutdown_result = match session_handle {
         Some(active_session) => shutdown_session(active_session).await,
         None => Ok(()),
@@ -51,12 +63,13 @@ async fn main() -> anyhow::Result<()> {
 fn current_or_new<'a>(
     slot: &'a mut Option<SessionHandle>,
     model: &Arc<impl Model + 'static>,
+    tools: &Arc<ToolSetup>,
 ) -> anyhow::Result<&'a mut SessionHandle> {
     match slot {
         Some(session_handle) => Ok(session_handle),
         None => {
-            let session_handle =
-                SessionHandle::new(Arc::clone(model)).context("opening a new session")?;
+            let session_handle = SessionHandle::new(Arc::clone(model), Arc::clone(tools))
+                .context("opening a new session")?;
             eprintln!("New session {}", session_handle.session_id());
             Ok(slot.insert(session_handle))
         }
@@ -82,6 +95,7 @@ async fn shutdown_session(mut session_handle: SessionHandle) -> anyhow::Result<(
 async fn run_repl(
     slot: &mut Option<SessionHandle>,
     model: &Arc<impl Model + 'static>,
+    tools: &Arc<ToolSetup>,
 ) -> anyhow::Result<()> {
     eprintln!("Type a question, /compact, /cancel ID, /resume [ID], /delete ID or /quit.");
     let mut lines = BufReader::new(tokio::io::stdin()).lines();
@@ -93,7 +107,7 @@ async fn run_repl(
                 let input = line.trim();
                 if input.is_empty() { continue }
                 let Some(command_text) = input.strip_prefix('/') else {
-                    let session_handle = current_or_new(slot, model)?;
+                    let session_handle = current_or_new(slot, model, tools)?;
                     let submission = session_handle.submit_round(input.to_owned());
                     while_reading_events(session_handle, submission)
                         .await
@@ -112,12 +126,12 @@ async fn run_repl(
                 };
                 match command {
                     Command::Quit => return Ok(()),
-                    Command::Compact => submit_op(current_or_new(slot, model)?, Op::Compact).await?,
+                    Command::Compact => submit_op(current_or_new(slot, model, tools)?, Op::Compact).await?,
                     Command::Cancel { round_id } => match slot.as_mut() {
                         Some(session_handle) => submit_op(session_handle, Op::Cancel { round_id }).await?,
                         None => eprintln!("No active round"),
                     },
-                    Command::Resume { session_id } => resume(slot, session_id, model).await?,
+                    Command::Resume { session_id } => resume(slot, session_id, model, tools).await?,
                     Command::Delete { session_id } => {
                         delete_session(slot.as_ref().map(SessionHandle::session_id), session_id);
                     }
@@ -147,6 +161,7 @@ async fn resume(
     slot: &mut Option<SessionHandle>,
     target: Option<SessionId>,
     model: &Arc<impl Model + 'static>,
+    tools: &Arc<ToolSetup>,
 ) -> anyhow::Result<()> {
     let current = slot.as_ref().map(SessionHandle::session_id);
     if let Some(session_handle) = slot.as_mut() {
@@ -177,7 +192,7 @@ async fn resume(
         return Ok(());
     }
 
-    let new_handle = match SessionHandle::get(target_id, Arc::clone(model)) {
+    let new_handle = match SessionHandle::get(target_id, Arc::clone(model), Arc::clone(tools)) {
         Ok(session_handle) => session_handle,
         Err(error) => {
             eprintln!("Resume failed: {error}");

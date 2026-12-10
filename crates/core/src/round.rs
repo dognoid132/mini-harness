@@ -1,10 +1,11 @@
 use crate::{
     HarnessError, Result,
-    context_manager::{HistoryItem, ToolCall},
-    model::{Model, ModelResponse, ToolDefinition},
-    sampling::{StepContext, sample_step},
+    context_manager::HistoryItem,
+    model::Model,
+    sampling::{StepOutcome, run_step},
     session::Session,
     task::{RunningTask, TaskOutput},
+    tools::ToolSetup,
 };
 use std::{fmt, str::FromStr};
 use uuid::Uuid;
@@ -68,68 +69,26 @@ pub(crate) async fn run_round(
     round: &RoundContext,
     input: TurnInput,
     model: &impl Model,
+    tools: &ToolSetup,
 ) -> Result<Option<TaskOutput>> {
     if !session.record_active_round_history(&round.id, [HistoryItem::User(input.prompt)]) {
         return Ok(None);
     }
 
-    let tools = vec![ToolDefinition {
-        name: "echo".to_owned(),
-        description: "Return the provided text unchanged.".to_owned(),
-        parameters: serde_json::json!({
-            "type": "object",
-            "properties": { "text": { "type": "string" } },
-            "required": ["text"],
-        }),
-    }];
     for number in 1..=round.max_steps {
-        let step = StepContext {
-            number,
-            history: session.history_snapshot(),
-            tools: tools.clone(),
-        };
-        match sample_step(model, step).await? {
-            ModelResponse::FinalText(reply) => {
+        match run_step(session, &round.id, number, model, tools).await? {
+            StepOutcome::Finished(reply) => {
                 return Ok(Some(TaskOutput {
                     history: vec![HistoryItem::Assistant(reply.clone())],
                     reply,
                 }));
             }
-            ModelResponse::ToolCall(call) => {
-                let result = run_mock_tool(&call);
-                if !session
-                    .record_active_round_history(&round.id, [HistoryItem::ToolCall(call), result])
-                {
-                    return Ok(None);
-                }
-            }
+            StepOutcome::Continue => {}
+            StepOutcome::Cancelled => return Ok(None),
         }
     }
 
     Err(HarnessError::StepBudgetExceeded {
         limit: round.max_steps,
     })
-}
-
-fn run_mock_tool(call: &ToolCall) -> HistoryItem {
-    let (text, is_error) = match call.name.as_str() {
-        "echo" => match serde_json::from_str::<EchoArguments>(&call.arguments) {
-            Ok(args) => (args.text, false),
-            Err(_) => (
-                "echo expects a JSON object with a string text field".to_owned(),
-                true,
-            ),
-        },
-        name => (format!("unknown tool: {name}"), true),
-    };
-    HistoryItem::ToolResult {
-        call_id: call.id.clone(),
-        text,
-        is_error,
-    }
-}
-
-#[derive(serde::Deserialize)]
-struct EchoArguments {
-    text: String,
 }

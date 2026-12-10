@@ -38,6 +38,9 @@ pub enum HarnessError {
     #[error("mock model script has no response for step {step}")]
     ModelScriptExhausted { step: usize },
 
+    #[error("tool already registered: {name}")]
+    DuplicateToolName { name: String },
+
     #[error("session is closed")]
     SessionClosed,
 

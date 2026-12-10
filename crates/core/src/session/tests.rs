@@ -3,6 +3,7 @@ use crate::{
     model::ScriptedModel,
     round::RoundOutcome,
     task::{SessionTask, TaskContext, TaskFinished, TaskOutput},
+    tools::{ToolCatalog, ToolSettings, ToolSetup},
 };
 
 struct WaitingTask;
@@ -55,6 +56,13 @@ async fn round_input_and_compact_run_in_order_and_only_round_input_writes_histor
         Arc::clone(&session),
         rx,
         Arc::new(ScriptedModel::default()),
+        Arc::new(ToolSetup::new(
+            ToolCatalog::default(),
+            ToolSettings {
+                supports_tool_calls: false,
+                allowed_tools: None,
+            },
+        )),
     ));
 
     let mut receipts = Vec::new();

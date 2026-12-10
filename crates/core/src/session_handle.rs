@@ -8,6 +8,7 @@ use crate::{
     protocol::{ClientOp, Event, Op},
     round::RoundId,
     session::{Session, SessionId, SessionSpawnArgs, SessionStart, Submission, store},
+    tools::ToolSetup,
 };
 
 const SUBMISSION_CAPACITY: usize = 32;
@@ -26,12 +27,16 @@ struct SessionIO {
 }
 
 impl SessionHandle {
-    pub fn new(model: Arc<impl Model + 'static>) -> Result<Self> {
-        Self::open(SessionStart::New, model)
+    pub fn new(model: Arc<impl Model + 'static>, tools: Arc<ToolSetup>) -> Result<Self> {
+        Self::open(SessionStart::New, model, tools)
     }
 
-    pub fn get(id: SessionId, model: Arc<impl Model + 'static>) -> Result<Self> {
-        Self::open(SessionStart::Resume(id), model)
+    pub fn get(
+        id: SessionId,
+        model: Arc<impl Model + 'static>,
+        tools: Arc<ToolSetup>,
+    ) -> Result<Self> {
+        Self::open(SessionStart::Resume(id), model, tools)
     }
 
     pub fn latest_id() -> Result<Option<SessionId>> {
@@ -65,11 +70,16 @@ impl SessionHandle {
         self.session_id
     }
 
-    fn open(start: SessionStart, model: Arc<impl Model + 'static>) -> Result<Self> {
+    fn open(
+        start: SessionStart,
+        model: Arc<impl Model + 'static>,
+        tools: Arc<ToolSetup>,
+    ) -> Result<Self> {
         let (tx_submission, rx_submission) = mpsc::channel(SUBMISSION_CAPACITY);
         let (tx_event, rx_event) = mpsc::channel(EVENT_CAPACITY);
         let (session_id, session, worker) = Session::initialize(SessionSpawnArgs {
             model,
+            tools,
             start,
             rx_submission,
             tx_event,
