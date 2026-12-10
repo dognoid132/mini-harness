@@ -5,11 +5,13 @@ use crate::{
     Result,
     model::Model,
     round::{RoundContext, TurnInput, run_round},
+    tools::ToolSetup,
 };
 
 pub(crate) struct RegularTask<M> {
     pub(crate) input: TurnInput,
     pub(crate) model: Arc<M>,
+    pub(crate) tools: Arc<ToolSetup>,
 }
 
 impl<M: Model + 'static> SessionTask for RegularTask<M> {
@@ -18,6 +20,13 @@ impl<M: Model + 'static> SessionTask for RegularTask<M> {
             id: context.round_id,
             max_steps: 8,
         };
-        run_round(&context.session, &round, self.input, self.model.as_ref()).await
+        run_round(
+            &context.session,
+            &round,
+            self.input,
+            self.model.as_ref(),
+            self.tools.as_ref(),
+        )
+        .await
     }
 }

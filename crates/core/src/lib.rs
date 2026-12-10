@@ -7,6 +7,7 @@ mod sampling;
 mod session;
 mod session_handle;
 mod task;
+pub mod tools;
 
 pub use error::{HarnessError, Result};
 pub use protocol::{ClientOp, Event, Op};

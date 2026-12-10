@@ -2,10 +2,11 @@ use super::{Session, SessionState, Submission, handler};
 use crate::{
     HarnessError, Result,
     context_manager::{HistoryItem, ToolCall},
-    model::{Model, ModelResponse, Prompt, ScriptedModel},
-    protocol::ClientOp,
+    model::{Model, ModelResponse, Prompt, ScriptedModel, ToolDefinition},
+    protocol::{ClientOp, Event, Op},
     round::{RoundId, RoundOutcome, TurnInput},
     task::{RegularTask, TaskFinished},
+    tools::{EchoTool, Tool, ToolCatalog, ToolFuture, ToolOutput, ToolSettings, ToolSetup},
 };
 use std::sync::Arc;
 use tokio::sync::{Notify, mpsc, oneshot};
@@ -62,9 +63,33 @@ fn call(id: &str, name: &str) -> ToolCall {
     }
 }
 
+fn echo_catalog() -> ToolCatalog {
+    let mut catalog = ToolCatalog::default();
+    catalog.register(EchoTool).unwrap();
+    catalog
+}
+
+fn all_tools(catalog: ToolCatalog) -> Arc<ToolSetup> {
+    Arc::new(ToolSetup::new(
+        catalog,
+        ToolSettings {
+            supports_tool_calls: true,
+            allowed_tools: None,
+        },
+    ))
+}
+
 fn start(
     session: &Arc<Session>,
     model: Arc<ObservedModel>,
+) -> (RoundId, oneshot::Receiver<RoundOutcome>) {
+    start_with_tools(session, model, all_tools(echo_catalog()))
+}
+
+fn start_with_tools(
+    session: &Arc<Session>,
+    model: Arc<ObservedModel>,
+    tools: Arc<ToolSetup>,
 ) -> (RoundId, oneshot::Receiver<RoundOutcome>) {
     let id = RoundId::new();
     let finished = session.spawn_task(
@@ -74,6 +99,7 @@ fn start(
                 prompt: "question".to_owned(),
             },
             model,
+            tools,
         },
     );
     (id, finished)
@@ -240,6 +266,7 @@ async fn queued_round_samples_history_after_predecessor_finishes() {
         Arc::clone(&session),
         rx,
         Arc::clone(&model),
+        all_tools(echo_catalog()),
     ));
 
     for input in ["first", "second"] {
@@ -272,4 +299,200 @@ async fn queued_round_samples_history_after_predecessor_finishes() {
     );
     model.release.notify_one();
     worker.await.unwrap();
+}
+
+#[derive(Default)]
+struct TestTool {
+    pause: Option<Arc<Notify>>,
+}
+
+impl Tool for TestTool {
+    fn definition(&self) -> ToolDefinition {
+        ToolDefinition {
+            name: "test_tool".to_owned(),
+            description: "Return a fixed test result.".to_owned(),
+            parameters: serde_json::json!({ "type": "object" }),
+        }
+    }
+
+    fn execute<'a>(&'a self, call: &'a ToolCall) -> ToolFuture<'a> {
+        Box::pin(async move {
+            assert_eq!(call.name, "test_tool");
+            if let Some(started) = &self.pause {
+                started.notify_one();
+                std::future::pending().await
+            } else {
+                ToolOutput {
+                    text: "test result".to_owned(),
+                    is_error: false,
+                }
+            }
+        })
+    }
+}
+
+#[tokio::test]
+async fn two_registered_tools_are_declared_and_dispatched_by_name() {
+    let mut catalog = echo_catalog();
+    catalog.register(TestTool::default()).unwrap();
+    let session = new_session();
+    let (model, mut prompts) = ObservedModel::new(
+        [
+            ModelResponse::ToolCall(call("echo-1", "echo")),
+            ModelResponse::ToolCall(call("test-1", "test_tool")),
+            ModelResponse::FinalText("done".to_owned()),
+        ],
+        None,
+    );
+    let running = start_with_tools(&session, model, all_tools(catalog));
+    assert!(matches!(
+        finish(&session, running).await,
+        RoundOutcome::Completed(reply) if reply == "done"
+    ));
+
+    let first = prompts.try_recv().unwrap();
+    let names: Vec<_> = first.tools.iter().map(|tool| tool.name.as_str()).collect();
+    assert_eq!(names, ["echo", "test_tool"]);
+    for (id, text) in [("echo-1", "payload"), ("test-1", "test result")] {
+        let next = prompts.try_recv().unwrap();
+        assert_eq!(
+            next.history.last(),
+            Some(&HistoryItem::ToolResult {
+                call_id: id.to_owned(),
+                text: text.to_owned(),
+                is_error: false,
+            }),
+        );
+    }
+}
+
+#[tokio::test]
+async fn model_capability_and_allowlist_control_declaration_and_execution() {
+    for (supports_tool_calls, visible) in [(true, &["test_tool"][..]), (false, &[][..])] {
+        let mut catalog = echo_catalog();
+        catalog.register(TestTool::default()).unwrap();
+        let tools = Arc::new(ToolSetup::new(
+            catalog,
+            ToolSettings {
+                supports_tool_calls,
+                allowed_tools: Some(vec!["test_tool".to_owned()]),
+            },
+        ));
+        // Attempt a call to a catalog entry disallowed by the current settings.
+        let name = if supports_tool_calls {
+            "echo"
+        } else {
+            "test_tool"
+        };
+        let hidden = call("hidden", name);
+        let (model, mut prompts) = ObservedModel::new(
+            [
+                ModelResponse::ToolCall(hidden.clone()),
+                ModelResponse::FinalText("done".to_owned()),
+            ],
+            None,
+        );
+        let session = new_session();
+        let running = start_with_tools(&session, model, tools);
+        assert!(matches!(
+            finish(&session, running).await,
+            RoundOutcome::Completed(reply) if reply == "done"
+        ));
+
+        let first = prompts.try_recv().unwrap();
+        let names: Vec<_> = first.tools.iter().map(|tool| tool.name.as_str()).collect();
+        assert_eq!(names, visible);
+        assert_eq!(
+            prompts.try_recv().unwrap().history.as_slice(),
+            [
+                HistoryItem::User("question".to_owned()),
+                HistoryItem::ToolCall(hidden),
+                HistoryItem::ToolResult {
+                    call_id: "hidden".to_owned(),
+                    text: format!("unknown tool: {name}"),
+                    is_error: true,
+                },
+            ],
+        );
+    }
+}
+
+#[tokio::test]
+async fn actor_queues_and_cancels_while_a_tool_is_pending() {
+    async fn submit(tx: &mpsc::Sender<Submission>, op: ClientOp) -> Option<RoundId> {
+        let (reply, receipt) = oneshot::channel();
+        assert!(tx.send(Submission::Client { op, reply }).await.is_ok());
+        receipt.await.unwrap()
+    }
+
+    let (events, mut rx_event) = mpsc::channel(16);
+    let session = Arc::new(Session::new(SessionState::default(), events));
+    let (tx, rx) = mpsc::channel(4);
+    let model = ScriptedModel::with_responses([
+        ModelResponse::ToolCall(call("pending", "test_tool")),
+        ModelResponse::FinalText("second reply".to_owned()),
+    ]);
+    let started = Arc::new(Notify::new());
+    let mut catalog = ToolCatalog::default();
+    catalog
+        .register(TestTool {
+            pause: Some(Arc::clone(&started)),
+        })
+        .unwrap();
+    let tools = all_tools(catalog);
+    let worker = tokio::spawn(handler::submission_loop(
+        Arc::clone(&session),
+        rx,
+        Arc::new(model),
+        tools,
+    ));
+    let first = submit(
+        &tx,
+        ClientOp::RoundInput {
+            prompt: "first".to_owned(),
+        },
+    )
+    .await
+    .unwrap();
+    started.notified().await;
+    let second = submit(
+        &tx,
+        ClientOp::RoundInput {
+            prompt: "second".to_owned(),
+        },
+    )
+    .await
+    .unwrap();
+    assert!(
+        submit(
+            &tx,
+            ClientOp::Op(Op::Cancel {
+                round_id: first.clone()
+            })
+        )
+        .await
+        .is_none()
+    );
+    drop(tx);
+    worker.await.unwrap();
+
+    let mut terminals = Vec::new();
+    while let Ok(event) = rx_event.try_recv() {
+        if let Event::Finished { id, outcome } = event {
+            terminals.push((id, outcome));
+        }
+    }
+    assert!(matches!(
+        terminals.as_slice(),
+        [(first_id, RoundOutcome::Cancelled), (second_id, RoundOutcome::Completed(reply))]
+            if first_id == &first && second_id == &second && reply == "second reply"
+    ));
+    assert_eq!(
+        session.history_snapshot().as_slice(),
+        [
+            HistoryItem::User("first".to_owned()),
+            HistoryItem::User("second".to_owned()),
+            HistoryItem::Assistant("second reply".to_owned()),
+        ],
+    );
 }

@@ -5,6 +5,7 @@ use crate::{
     protocol::{ClientOp, Event, Op},
     round::{RoundId, RoundOutcome, TurnInput},
     task::{CompactTask, RegularTask, TaskFinished},
+    tools::ToolSetup,
 };
 use std::{collections::VecDeque, sync::Arc};
 use tokio::sync::{mpsc, oneshot};
@@ -18,6 +19,7 @@ pub(super) async fn submission_loop(
     session: Arc<Session>,
     mut rx: mpsc::Receiver<Submission>,
     model: Arc<impl Model + 'static>,
+    tools: Arc<ToolSetup>,
 ) {
     let mut pending: VecDeque<(RoundId, Work)> = VecDeque::new();
     let mut completion = None;
@@ -31,6 +33,7 @@ pub(super) async fn submission_loop(
                         RegularTask {
                             input: TurnInput { prompt },
                             model: Arc::clone(&model),
+                            tools: Arc::clone(&tools),
                         },
                     ),
                     Work::Compact => session.spawn_task(id.clone(), CompactTask),
