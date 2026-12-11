@@ -1,17 +1,27 @@
 use std::{
     fmt,
     str::FromStr,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
 };
-use tokio::{runtime::Handle as RuntimeHandle, sync::mpsc, task::JoinHandle};
+
+use tokio::{
+    sync::{mpsc, oneshot},
+    task::JoinHandle,
+};
 
 use crate::{
-    context_manager::{ContextManager, HistoryItem},
-    model::Model,
+    ConversationTurn, HarnessError, Result, SessionSettings, ToolCallOutcome,
+    context_manager::{ContextManager, ContextSnapshot, HistoryItem, SummaryCandidate},
+    model::{Model, ToolBatch},
     protocol::{ClientOp, Event},
-    round::{Phase, RoundId, RunningRound},
+    round::{Phase, RoundId, RoundOutcome, RunningRound},
     tools::ToolSetup,
 };
+
+use self::store::{Change, StoredSession, ToolCompletion};
 
 mod handler;
 pub(crate) mod store;
@@ -34,7 +44,7 @@ impl fmt::Display for SessionId {
 impl FromStr for SessionId {
     type Err = uuid::Error;
 
-    fn from_str(value: &str) -> Result<Self, Self::Err> {
+    fn from_str(value: &str) -> std::result::Result<Self, Self::Err> {
         uuid::Uuid::parse_str(value).map(Self)
     }
 }
@@ -42,67 +52,140 @@ impl FromStr for SessionId {
 pub(crate) struct Session {
     pub(crate) active_round: Mutex<Option<RunningRound>>,
     tx_event: mpsc::Sender<Event>,
-    state: Mutex<SessionState>,
+    settings: SessionSettings,
+    history: Arc<Mutex<ContextManager>>,
+    writes: mpsc::Sender<WriteMessage>,
+    storage_failed: Arc<AtomicBool>,
+    cleanup_failed: AtomicBool,
 }
 
 pub(crate) enum Submission {
     Client {
         op: ClientOp,
-        reply: tokio::sync::oneshot::Sender<Option<RoundId>>,
+        reply: oneshot::Sender<Result<Option<RoundId>>>,
     },
-    IsIdle(tokio::sync::oneshot::Sender<bool>),
+    IsIdle(oneshot::Sender<bool>),
 }
 
-#[derive(Default)]
-pub(crate) struct SessionState {
-    history: ContextManager,
+enum WriteMessage {
+    Commit {
+        id: RoundId,
+        change: Change,
+        reply: oneshot::Sender<Result<Vec<ToolCompletion>>>,
+    },
+    Close,
 }
 
 pub(crate) enum SessionStart {
-    New,
+    New(Box<SessionSettings>),
     Resume(SessionId),
 }
 
-pub(crate) struct SessionSpawnArgs<M> {
-    pub(crate) model: Arc<M>,
-    pub(crate) tools: Arc<ToolSetup>,
+pub(crate) struct SessionSpawnArgs<F> {
+    pub(crate) services: F,
+    pub(crate) store: store::SessionStore,
     pub(crate) start: SessionStart,
     pub(crate) rx_submission: mpsc::Receiver<Submission>,
     pub(crate) tx_event: mpsc::Sender<Event>,
 }
 
+pub(crate) struct InitializedSession {
+    pub(crate) id: SessionId,
+    pub(crate) session: Arc<Session>,
+    pub(crate) worker: JoinHandle<Result<()>>,
+    pub(crate) transcript: Vec<ConversationTurn>,
+}
+
 impl Session {
-    pub(crate) fn initialize(
-        args: SessionSpawnArgs<impl Model + 'static>,
-    ) -> crate::Result<(SessionId, Arc<Self>, JoinHandle<()>)> {
-        let runtime = RuntimeHandle::try_current()?;
+    pub(crate) async fn initialize<M: Model + 'static>(
+        args: SessionSpawnArgs<impl FnOnce(&SessionSettings) -> Result<(Arc<M>, Arc<ToolSetup>)>>,
+    ) -> Result<InitializedSession> {
         let SessionSpawnArgs {
-            model,
-            tools,
+            services,
+            store,
             start,
             rx_submission,
             tx_event,
         } = args;
-        let (id, state) = match start {
-            SessionStart::New => (store::create()?, SessionState::default()),
-            SessionStart::Resume(id) => (id, store::load_state(id)?),
+        let (mut stored, (model, tools)) = match start {
+            SessionStart::New(settings) => {
+                settings.validate()?;
+                let services = services(&settings)?;
+                (store.create(*settings).await?, services)
+            }
+            SessionStart::Resume(id) => {
+                let stored = store.load(id).await?;
+                let services = services(&stored.settings)?;
+                (stored, services)
+            }
         };
-        let session = Arc::new(Self::new(state, tx_event));
-        let worker = runtime.spawn(handler::submission_loop(
-            Arc::clone(&session),
-            rx_submission,
-            model,
-            tools,
-        ));
-        Ok((id, session, worker))
+        let id = stored.writer.id();
+        let transcript = std::mem::take(&mut stored.history.transcript);
+        let (session, writer) = Self::new(stored, tx_event);
+        let worker_session = Arc::clone(&session);
+        let worker = tokio::spawn(async move {
+            handler::submission_loop(Arc::clone(&worker_session), rx_submission, model, tools)
+                .await;
+            let _ = worker_session.writes.send(WriteMessage::Close).await;
+            writer.await?;
+            Ok(())
+        });
+        Ok(InitializedSession {
+            id,
+            session,
+            worker,
+            transcript,
+        })
     }
 
-    fn new(state: SessionState, tx_event: mpsc::Sender<Event>) -> Self {
-        Self {
-            active_round: Mutex::new(None),
-            tx_event,
-            state: Mutex::new(state),
-        }
+    fn new(stored: StoredSession, tx_event: mpsc::Sender<Event>) -> (Arc<Self>, JoinHandle<()>) {
+        let StoredSession {
+            settings,
+            history,
+            summary,
+            mut writer,
+            ..
+        } = stored;
+        let (writes, mut pending) = mpsc::channel(16);
+        let history = Arc::new(Mutex::new(ContextManager::restore(history, summary)));
+        let storage_failed = Arc::new(AtomicBool::new(false));
+        let writer_history = Arc::clone(&history);
+        let writer_failed = Arc::clone(&storage_failed);
+        let worker = tokio::task::spawn_blocking(move || {
+            while let Some(WriteMessage::Commit { id, change, reply }) = pending.blocking_recv() {
+                let result = if writer_failed.load(Ordering::Acquire) {
+                    Err(HarnessError::SessionStoreClosed)
+                } else {
+                    writer.apply(&id, change).map(|update| {
+                        writer_history
+                            .lock()
+                            .expect("history mutex poisoned")
+                            .apply(update.history);
+                        update.tool_completions
+                    })
+                };
+                if result.is_err() {
+                    writer_failed.store(true, Ordering::Release);
+                }
+                let _ = reply.send(result);
+            }
+        });
+        (
+            Arc::new(Self {
+                active_round: Mutex::new(None),
+                tx_event,
+                settings,
+                history,
+                writes,
+                storage_failed,
+                cleanup_failed: AtomicBool::new(false),
+            }),
+            worker,
+        )
+    }
+
+    pub(crate) fn settings(&self) -> &SessionSettings {
+        &self.settings
     }
 
     fn has_active_round(&self) -> bool {
@@ -112,49 +195,168 @@ impl Session {
             .is_some()
     }
 
-    pub(crate) fn history_snapshot(&self) -> Arc<Vec<HistoryItem>> {
-        self.state
+    fn must_stop(&self) -> bool {
+        self.storage_failed.load(Ordering::Acquire)
+            || self.cleanup_failed.load(Ordering::Acquire)
+            || self.writes.is_closed()
+    }
+
+    pub(crate) fn block_after_cleanup_failure(&self) {
+        self.cleanup_failed.store(true, Ordering::Release);
+    }
+
+    pub(crate) fn instructions_for_next_dialogue(&self) -> Option<String> {
+        self.history
             .lock()
-            .expect("session state mutex poisoned")
-            .history
+            .expect("history mutex poisoned")
+            .instructions_for_next_dialogue(self.settings.instructions.as_deref())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn history_snapshot(&self) -> Arc<Vec<HistoryItem>> {
+        self.context_snapshot().items
+    }
+
+    pub(crate) fn context_snapshot(&self) -> ContextSnapshot {
+        self.history
+            .lock()
+            .expect("history mutex poisoned")
             .snapshot()
     }
 
-    pub(crate) fn record_active_round_history(
+    async fn commit(&self, id: &RoundId, change: Change) -> Result<()> {
+        self.write(id, change).await.map(|_| ())
+    }
+
+    async fn write(&self, id: &RoundId, change: Change) -> Result<Vec<ToolCompletion>> {
+        let (reply, receipt) = oneshot::channel();
+        self.writes
+            .send(WriteMessage::Commit {
+                id: id.clone(),
+                change,
+                reply,
+            })
+            .await
+            .map_err(|_| HarnessError::SessionStoreClosed)?;
+        receipt
+            .await
+            .map_err(|_| HarnessError::SessionStoreClosed)?
+    }
+
+    pub(crate) async fn record_tool_batch(
         &self,
         id: &RoundId,
-        items: impl IntoIterator<Item = HistoryItem>,
-    ) -> bool {
-        // Take the active round lock first so cancellation and history writes are ordered.
-        let active = self
+        step: usize,
+        batch: ToolBatch,
+    ) -> Result<()> {
+        self.commit(id, Change::ToolBatch { step, batch }).await
+    }
+
+    pub(crate) async fn record_tool_start(
+        &self,
+        id: &RoundId,
+        step: usize,
+        call_id: String,
+    ) -> Result<()> {
+        self.commit(id, Change::ToolStarted { step, call_id }).await
+    }
+
+    pub(crate) async fn record_tool_result(
+        &self,
+        id: &RoundId,
+        step: usize,
+        call_id: String,
+        outcome: ToolCallOutcome,
+        text: String,
+    ) -> Result<()> {
+        self.commit(
+            id,
+            Change::ToolResult {
+                completion: ToolCompletion {
+                    step,
+                    call_id: call_id.clone(),
+                    outcome,
+                },
+                text,
+            },
+        )
+        .await?;
+        self.emit(Event::ToolFinished {
+            id: id.clone(),
+            step,
+            call_id,
+            outcome,
+        })
+        .await;
+        Ok(())
+    }
+
+    pub(crate) async fn finish_round(
+        &self,
+        id: &RoundId,
+        outcome: &RoundOutcome,
+        history: Vec<HistoryItem>,
+        input_rejected: bool,
+        summary: Option<SummaryCandidate>,
+    ) -> Result<()> {
+        let completed = self
+            .write(
+                id,
+                Change::Finish {
+                    status: outcome.into(),
+                    history,
+                    input_rejected,
+                    summary,
+                },
+            )
+            .await?;
+        for call in completed {
+            self.emit(Event::ToolFinished {
+                id: id.clone(),
+                step: call.step,
+                call_id: call.call_id,
+                outcome: call.outcome,
+            })
+            .await;
+        }
+        Ok(())
+    }
+
+    fn cancel_active_after_storage_failure(&self) {
+        let id = self
             .active_round
             .lock()
-            .expect("active round mutex poisoned");
-        if !active
+            .expect("active round mutex poisoned")
+            .as_ref()
+            .map(|round| round.state.id.clone());
+        if let Some(id) = id {
+            self.request_cancel(&id);
+        }
+    }
+
+    pub(crate) fn is_round_running(&self, id: &RoundId) -> bool {
+        self.active_round
+            .lock()
+            .expect("active round mutex poisoned")
             .as_ref()
             .is_some_and(|round| &round.state.id == id && round.state.phase == Phase::Running)
-        {
-            return false;
-        }
-        self.record_history(items);
-        true
     }
 
-    pub(crate) fn record_history(&self, items: impl IntoIterator<Item = HistoryItem>) {
-        self.state
-            .lock()
-            .expect("session state mutex poisoned")
-            .history
-            .append_items(items);
-    }
-
-    async fn emit(&self, event: Event) {
+    pub(crate) async fn emit(&self, event: Event) {
         let _ = self.tx_event.send(event).await;
     }
 }
 
 #[cfg(test)]
+mod round_tests;
+#[cfg(test)]
 mod tests;
 
 #[cfg(test)]
-mod round_tests;
+mod resume_tests;
+
+#[cfg(test)]
+mod compact_tests;
+
+#[cfg(test)]
+mod batch_tests;

@@ -3,11 +3,14 @@ use std::{future::Future, sync::Arc};
 use tokio::{sync::mpsc, task::JoinHandle};
 
 use crate::{
-    HarnessError, Result,
+    ConversationTurn, HarnessError, Result, SessionSettings,
     model::Model,
     protocol::{ClientOp, Event, Op},
     round::RoundId,
-    session::{Session, SessionId, SessionSpawnArgs, SessionStart, Submission, store},
+    session::{
+        InitializedSession, Session, SessionId, SessionSpawnArgs, SessionStart, Submission,
+        store::SessionStore,
+    },
     tools::ToolSetup,
 };
 
@@ -18,7 +21,8 @@ pub struct SessionHandle {
     session_id: SessionId,
     _session: Arc<Session>,
     io: SessionIO,
-    worker: JoinHandle<()>,
+    worker: JoinHandle<Result<()>>,
+    resume_transcript: Vec<ConversationTurn>,
 }
 
 struct SessionIO {
@@ -27,24 +31,20 @@ struct SessionIO {
 }
 
 impl SessionHandle {
-    pub fn new(model: Arc<impl Model + 'static>, tools: Arc<ToolSetup>) -> Result<Self> {
-        Self::open(SessionStart::New, model, tools)
-    }
-
-    pub fn get(
-        id: SessionId,
-        model: Arc<impl Model + 'static>,
-        tools: Arc<ToolSetup>,
+    pub async fn new<M: Model + 'static>(
+        store: SessionStore,
+        settings: SessionSettings,
+        model: impl FnOnce(&SessionSettings) -> Result<Arc<M>>,
     ) -> Result<Self> {
-        Self::open(SessionStart::Resume(id), model, tools)
+        Self::open(store, SessionStart::New(Box::new(settings)), model).await
     }
 
-    pub fn latest_id() -> Result<Option<SessionId>> {
-        store::latest_id(None).map_err(HarnessError::from)
-    }
-
-    pub fn latest_except(id: SessionId) -> Result<Option<SessionId>> {
-        store::latest_id(Some(id)).map_err(HarnessError::from)
+    pub async fn get<M: Model + 'static>(
+        store: SessionStore,
+        id: SessionId,
+        model: impl FnOnce(&SessionSettings) -> Result<Arc<M>>,
+    ) -> Result<Self> {
+        Self::open(store, SessionStart::Resume(id), model).await
     }
 
     pub fn is_idle(&self) -> impl Future<Output = Result<bool>> + use<> {
@@ -62,28 +62,55 @@ impl SessionHandle {
         }
     }
 
-    pub fn delete(id: SessionId) -> Result<()> {
-        store::delete(id).map_err(HarnessError::from)
-    }
-
     pub fn session_id(&self) -> SessionId {
         self.session_id
     }
 
-    fn open(
+    pub fn take_resume_transcript(&mut self) -> Vec<ConversationTurn> {
+        std::mem::take(&mut self.resume_transcript)
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn new_with_tools<M: Model + 'static>(
+        store: SessionStore,
+        settings: SessionSettings,
+        services: impl FnOnce(&SessionSettings) -> Result<(Arc<M>, Arc<ToolSetup>)>,
+    ) -> Result<Self> {
+        Self::open_with_services(store, SessionStart::New(Box::new(settings)), services).await
+    }
+
+    async fn open<M: Model + 'static>(
+        store: SessionStore,
         start: SessionStart,
-        model: Arc<impl Model + 'static>,
-        tools: Arc<ToolSetup>,
+        model: impl FnOnce(&SessionSettings) -> Result<Arc<M>>,
+    ) -> Result<Self> {
+        Self::open_with_services(store, start, |settings| {
+            let tools = ToolSetup::builtins(&settings.tools)?;
+            Ok((model(settings)?, Arc::new(tools)))
+        })
+        .await
+    }
+
+    async fn open_with_services<M: Model + 'static>(
+        store: SessionStore,
+        start: SessionStart,
+        services: impl FnOnce(&SessionSettings) -> Result<(Arc<M>, Arc<ToolSetup>)>,
     ) -> Result<Self> {
         let (tx_submission, rx_submission) = mpsc::channel(SUBMISSION_CAPACITY);
         let (tx_event, rx_event) = mpsc::channel(EVENT_CAPACITY);
-        let (session_id, session, worker) = Session::initialize(SessionSpawnArgs {
-            model,
-            tools,
+        let InitializedSession {
+            id: session_id,
+            session,
+            worker,
+            transcript,
+        } = Session::initialize(SessionSpawnArgs {
+            services,
+            store,
             start,
             rx_submission,
             tx_event,
-        })?;
+        })
+        .await?;
         Ok(Self {
             session_id,
             _session: session,
@@ -92,6 +119,7 @@ impl SessionHandle {
                 rx_event,
             },
             worker,
+            resume_transcript: transcript,
         })
     }
 
@@ -108,7 +136,7 @@ impl SessionHandle {
             receipt.await.map_err(|source| HarnessError::SignalLost {
                 operation: "submission was acknowledged",
                 source,
-            })
+            })?
         }
     }
 
@@ -130,7 +158,7 @@ impl SessionHandle {
     pub async fn join(self) -> Result<()> {
         // Close both endpoints before joining so the worker can finish without a caller.
         drop(self.io);
-        self.worker.await.map_err(HarnessError::from)
+        self.worker.await?
     }
 
     /// Close the submission endpoint and deliver remaining events while the worker exits.
@@ -157,6 +185,6 @@ impl SessionHandle {
         while let Some(event) = rx_event.recv().await {
             on_event(event);
         }
-        worker_result.map_err(HarnessError::from)
+        worker_result?
     }
 }
