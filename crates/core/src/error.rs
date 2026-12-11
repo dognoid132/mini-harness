@@ -16,6 +16,24 @@ pub enum HarnessError {
     #[error("round exhausted its sampling budget of {limit} steps")]
     StepBudgetExceeded { limit: usize },
 
+    #[error(
+        "estimated prompt size {estimated} tokens exceeds the input budget of {limit}; use /compact or shorten the input"
+    )]
+    ContextBudgetExceeded {
+        estimated: usize,
+        limit: usize,
+        before_first_sample: bool,
+    },
+
+    #[error("oldest eligible dialogue does not fit the summary budget; try a new session")]
+    CompactInputTooLarge,
+
+    #[error("invalid summary: {0}")]
+    InvalidSummary(&'static str),
+
+    #[error("conversation changed before the summary could be saved")]
+    StaleSummary,
+
     #[error("set DEEPSEEK_API_KEY to use the DeepSeek model")]
     MissingDeepSeekApiKey,
 
@@ -40,6 +58,55 @@ pub enum HarnessError {
 
     #[error("tool already registered: {name}")]
     DuplicateToolName { name: String },
+
+    #[error("invalid parameter schema for tool {name}: {reason}")]
+    InvalidToolSchema { name: String, reason: &'static str },
+
+    #[error("unknown tool in session settings: {name}")]
+    UnknownConfiguredTool { name: String },
+
+    #[error("the model requested {count} tools in one step (limit {limit})")]
+    TooManyToolCalls { count: usize, limit: usize },
+
+    #[error("tool cleanup failed: {0}")]
+    ToolCleanup(String),
+
+    #[error("session storage failed: {0}")]
+    SessionStorage(#[from] rusqlite::Error),
+
+    #[error("invalid session data: {0}")]
+    SessionData(#[from] serde_json::Error),
+
+    #[error("invalid session settings: {0}")]
+    InvalidSessionSettings(&'static str),
+
+    #[error("session {0} was not found")]
+    SessionNotFound(crate::SessionId),
+
+    #[error("session {0} has an older ID-only record with no saved history")]
+    LegacySession(crate::SessionId),
+
+    #[error("session {0} is already open")]
+    SessionInUse(crate::SessionId),
+
+    #[error("cannot open session workspace {}: {source}", path.display())]
+    SessionWorkspace {
+        path: std::path::PathBuf,
+        #[source]
+        source: io::Error,
+    },
+
+    #[error("unsupported session database schema version {0}")]
+    SessionSchema(i64),
+
+    #[error("invalid session record: {0}")]
+    InvalidSessionRecord(&'static str),
+
+    #[error("session state changed on disk")]
+    SessionWriteConflict,
+
+    #[error("session storage has stopped accepting writes")]
+    SessionStoreClosed,
 
     #[error("session is closed")]
     SessionClosed,

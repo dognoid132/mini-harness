@@ -11,9 +11,34 @@ pub enum Op {
     Shutdown,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ToolCallOutcome {
+    Succeeded,
+    Failed,
+    Rejected,
+    TimedOut,
+    Cancelled,
+    NotStarted,
+}
+
 pub enum Event {
     Queued(RoundId),
     Started(RoundId),
-    Finished { id: RoundId, outcome: RoundOutcome },
+    ToolStarted {
+        id: RoundId,
+        step: usize,
+        call_id: String,
+        name: String,
+    },
+    ToolFinished {
+        id: RoundId,
+        step: usize,
+        call_id: String,
+        outcome: ToolCallOutcome,
+    },
+    Finished {
+        id: RoundId,
+        outcome: RoundOutcome,
+    },
     CancelRejected(RoundId),
 }

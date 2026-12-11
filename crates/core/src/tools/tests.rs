@@ -2,11 +2,49 @@ use super::*;
 
 #[test]
 fn duplicate_tool_names_are_rejected_at_registration() {
-    let mut catalog = ToolCatalog::default();
-    catalog.register(EchoTool).unwrap();
+    let mut registry = ToolRegistry::default();
+    registry.register(EchoTool).unwrap();
     assert!(matches!(
-        catalog.register(EchoTool),
+        registry.register(EchoTool),
         Err(HarnessError::DuplicateToolName { name }) if name == "echo"
     ));
-    assert_eq!(catalog.entries.len(), 1);
+    assert_eq!(registry.entries.len(), 1);
+}
+
+#[test]
+fn invalid_parameter_schemas_are_rejected_before_binding() {
+    struct InvalidSchema(JsonSchema);
+
+    impl Tool for InvalidSchema {
+        fn definition(&self) -> ToolDefinition {
+            ToolDefinition {
+                parameters: self.0.clone(),
+                ..EchoTool.definition()
+            }
+        }
+
+        fn execute<'a>(
+            &'a self,
+            call: &'a ToolCall,
+            context: &'a ToolExecutionContext,
+        ) -> ToolFuture<'a> {
+            EchoTool.execute(call, context)
+        }
+    }
+
+    for schema in [
+        JsonSchema::String,
+        JsonSchema::object(
+            [("nested", JsonSchema::object([], &["missing"]))],
+            &["nested"],
+        ),
+        JsonSchema::object([("text", JsonSchema::String)], &["text", "text"]),
+    ] {
+        let mut registry = ToolRegistry::default();
+        assert!(matches!(
+            registry.register(InvalidSchema(schema)),
+            Err(HarnessError::InvalidToolSchema { name, .. }) if name == "echo"
+        ));
+        assert!(registry.handler("echo").is_none());
+    }
 }

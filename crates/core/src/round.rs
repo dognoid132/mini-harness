@@ -3,8 +3,7 @@ use crate::{
     context_manager::HistoryItem,
     model::Model,
     sampling::{StepOutcome, run_step},
-    session::Session,
-    task::{RunningTask, TaskOutput},
+    task::{RunningTask, TaskContext, TaskOutput},
     tools::ToolSetup,
 };
 use std::{fmt, str::FromStr};
@@ -55,31 +54,24 @@ pub(crate) enum Phase {
     Finishing,
 }
 
-pub(crate) struct TurnInput {
-    pub(crate) prompt: String,
-}
-
 pub(crate) struct RoundContext {
     pub(crate) id: RoundId,
     pub(crate) max_steps: usize,
+    pub(crate) instructions: Option<String>,
 }
 
 pub(crate) async fn run_round(
-    session: &Session,
+    context: &TaskContext,
     round: &RoundContext,
-    input: TurnInput,
     model: &impl Model,
     tools: &ToolSetup,
 ) -> Result<Option<TaskOutput>> {
-    if !session.record_active_round_history(&round.id, [HistoryItem::User(input.prompt)]) {
-        return Ok(None);
-    }
-
     for number in 1..=round.max_steps {
-        match run_step(session, &round.id, number, model, tools).await? {
+        match run_step(context, round, number, model, tools).await? {
             StepOutcome::Finished(reply) => {
                 return Ok(Some(TaskOutput {
                     history: vec![HistoryItem::Assistant(reply.clone())],
+                    summary: None,
                     reply,
                 }));
             }

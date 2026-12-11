@@ -1,19 +1,17 @@
-use super::{Session, Submission};
+use super::{
+    Session, Submission,
+    store::{Change, RoundRequest},
+};
 use crate::{
-    HarnessError,
+    HarnessError, Result,
     model::Model,
     protocol::{ClientOp, Event, Op},
-    round::{RoundId, RoundOutcome, TurnInput},
+    round::{RoundId, RoundOutcome},
     task::{CompactTask, RegularTask, TaskFinished},
     tools::ToolSetup,
 };
 use std::{collections::VecDeque, sync::Arc};
 use tokio::sync::{mpsc, oneshot};
-
-enum Work {
-    RoundInput(String),
-    Compact,
-}
 
 pub(super) async fn submission_loop(
     session: Arc<Session>,
@@ -21,25 +19,45 @@ pub(super) async fn submission_loop(
     model: Arc<impl Model + 'static>,
     tools: Arc<ToolSetup>,
 ) {
-    let mut pending: VecDeque<(RoundId, Work)> = VecDeque::new();
+    let mut pending: VecDeque<(RoundId, RoundRequest)> = VecDeque::new();
     let mut completion = None;
     let mut input_closed = false;
     loop {
+        if session.must_stop() {
+            rx.close();
+            input_closed = true;
+            pending.clear();
+            session.cancel_active_after_storage_failure();
+        }
         if !session.has_active_round() {
             if let Some((id, work)) = pending.pop_front() {
+                if let Err(error) = session.commit(&id, Change::Start(work.clone())).await {
+                    session
+                        .emit(Event::Finished {
+                            id,
+                            outcome: RoundOutcome::Failed(error),
+                        })
+                        .await;
+                    continue;
+                }
+                session.emit(Event::Started(id.clone())).await;
                 let finished = match work {
-                    Work::RoundInput(prompt) => session.spawn_task(
+                    RoundRequest::Input(_) => session.spawn_task(
                         id.clone(),
                         RegularTask {
-                            input: TurnInput { prompt },
                             model: Arc::clone(&model),
                             tools: Arc::clone(&tools),
                         },
                     ),
-                    Work::Compact => session.spawn_task(id.clone(), CompactTask),
+                    RoundRequest::Compact => session.spawn_task(
+                        id.clone(),
+                        CompactTask {
+                            model: Arc::clone(&model),
+                            tools: Arc::clone(&tools),
+                        },
+                    ),
                 };
                 completion = Some((id.clone(), finished));
-                session.emit(Event::Started(id)).await;
             } else if input_closed {
                 break;
             }
@@ -48,7 +66,7 @@ pub(super) async fn submission_loop(
             submission = rx.recv(), if !input_closed => {
                 match submission {
                     Some(Submission::Client { op: ClientOp::RoundInput { prompt }, reply }) => {
-                        queue_round(&session, &mut pending, Work::RoundInput(prompt), reply).await;
+                        queue_round(&session, &mut pending, RoundRequest::Input(prompt), reply).await;
                     }
                     Some(Submission::Client { op: ClientOp::Op(op), reply }) => {
                         handle_op(&session, &mut pending, &mut rx, op, reply).await;
@@ -72,35 +90,42 @@ pub(super) async fn submission_loop(
 
 async fn queue_round(
     session: &Session,
-    pending: &mut VecDeque<(RoundId, Work)>,
-    work: Work,
-    reply: oneshot::Sender<Option<RoundId>>,
+    pending: &mut VecDeque<(RoundId, RoundRequest)>,
+    work: RoundRequest,
+    reply: oneshot::Sender<Result<Option<RoundId>>>,
 ) {
     let id = RoundId::new();
-    pending.push_back((id.clone(), work));
-    let _ = reply.send(Some(id.clone()));
-    session.emit(Event::Queued(id)).await;
+    match session.commit(&id, Change::Queue(work.clone())).await {
+        Ok(()) => {
+            pending.push_back((id.clone(), work));
+            let _ = reply.send(Ok(Some(id.clone())));
+            session.emit(Event::Queued(id)).await;
+        }
+        Err(error) => {
+            let _ = reply.send(Err(error));
+        }
+    }
 }
 
 async fn handle_op(
     session: &Session,
-    pending: &mut VecDeque<(RoundId, Work)>,
+    pending: &mut VecDeque<(RoundId, RoundRequest)>,
     rx: &mut mpsc::Receiver<Submission>,
     op: Op,
-    reply: oneshot::Sender<Option<RoundId>>,
+    reply: oneshot::Sender<Result<Option<RoundId>>>,
 ) {
     match op {
-        Op::Compact => queue_round(session, pending, Work::Compact, reply).await,
+        Op::Compact => queue_round(session, pending, RoundRequest::Compact, reply).await,
         Op::Cancel { round_id } => {
             let accepted = session.request_cancel(&round_id);
-            let _ = reply.send(None);
+            let _ = reply.send(Ok(None));
             if !accepted {
                 session.emit(Event::CancelRejected(round_id)).await;
             }
         }
         Op::Shutdown => {
             rx.close();
-            let _ = reply.send(None);
+            let _ = reply.send(Ok(None));
         }
     }
 }

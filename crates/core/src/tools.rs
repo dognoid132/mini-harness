@@ -1,4 +1,17 @@
-use std::{future::Future, pin::Pin};
+mod echo;
+mod execution;
+mod json_schema;
+
+pub use echo::EchoTool;
+pub use execution::ToolExecutionContext;
+pub(crate) use execution::ToolScope;
+pub use json_schema::JsonSchema;
+
+use std::{
+    collections::{BTreeMap, btree_map::Entry},
+    future::Future,
+    pin::Pin,
+};
 
 use crate::{
     HarnessError, Result,
@@ -14,7 +27,11 @@ pub type ToolFuture<'a> = Pin<Box<dyn Future<Output = ToolOutput> + Send + 'a>>;
 
 pub trait Tool: Send + Sync {
     fn definition(&self) -> ToolDefinition;
-    fn execute<'a>(&'a self, call: &'a ToolCall) -> ToolFuture<'a>;
+    fn execute<'a>(
+        &'a self,
+        call: &'a ToolCall,
+        context: &'a ToolExecutionContext,
+    ) -> ToolFuture<'a>;
 }
 
 struct RegisteredTool {
@@ -23,143 +40,119 @@ struct RegisteredTool {
 }
 
 #[derive(Default)]
-pub struct ToolCatalog {
-    entries: Vec<RegisteredTool>,
+pub struct ToolRegistry {
+    entries: BTreeMap<String, RegisteredTool>,
 }
 
-impl ToolCatalog {
+impl ToolRegistry {
     pub fn register(&mut self, tool: impl Tool + 'static) -> Result<()> {
         let definition = tool.definition();
-        if self
-            .entries
-            .iter()
-            .any(|entry| entry.definition.name == definition.name)
-        {
+        let name = definition.name.clone();
+        let Entry::Vacant(entry) = self.entries.entry(name) else {
             return Err(HarnessError::DuplicateToolName {
                 name: definition.name,
             });
+        };
+        if let Err(reason) = definition.parameters.validate_parameters() {
+            return Err(HarnessError::InvalidToolSchema {
+                name: definition.name,
+                reason,
+            });
         }
-        self.entries.push(RegisteredTool {
+        entry.insert(RegisteredTool {
             definition,
             handler: Box::new(tool),
         });
         Ok(())
     }
+
+    fn builtins(settings: &ToolSettings) -> Result<Self> {
+        let mut registry = Self::default();
+        if settings.allows(EchoTool::NAME) {
+            registry.register(EchoTool)?;
+        }
+        if let Some(name) = settings
+            .allowed_tools
+            .iter()
+            .flatten()
+            .find(|name| !registry.entries.contains_key(name.as_str()))
+        {
+            return Err(HarnessError::UnknownConfiguredTool { name: name.clone() });
+        }
+        Ok(registry)
+    }
+
+    fn handler(&self, name: &str) -> Option<&dyn Tool> {
+        self.entries.get(name).map(|entry| entry.handler.as_ref())
+    }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ToolSettings {
     pub supports_tool_calls: bool,
-    /// When unset, all tools in the catalog are allowed.
+    /// When unset, all built-in tools are allowed.
     pub allowed_tools: Option<Vec<String>>,
 }
 
-pub struct ToolSetup {
-    catalog: ToolCatalog,
+impl ToolSettings {
+    fn allows(&self, name: &str) -> bool {
+        self.allowed_tools
+            .as_ref()
+            .is_none_or(|allowed| allowed.iter().any(|tool| tool == name))
+    }
+}
+
+pub(crate) struct ToolSetup {
+    registry: ToolRegistry,
     settings: ToolSettings,
 }
 
 impl ToolSetup {
-    pub fn new(catalog: ToolCatalog, settings: ToolSettings) -> Self {
-        Self { catalog, settings }
+    pub(crate) fn new(registry: ToolRegistry, settings: ToolSettings) -> Self {
+        Self { registry, settings }
     }
 
-    pub(crate) fn build_router(&self) -> ToolRouter<'_> {
-        let entries = self
-            .catalog
-            .entries
-            .iter()
-            .filter(|entry| {
-                self.settings.supports_tool_calls
-                    && self
-                        .settings
-                        .allowed_tools
-                        .as_ref()
-                        .is_none_or(|allowed| allowed.contains(&entry.definition.name))
-            })
-            .collect();
-        let registry = ToolRegistry { entries };
-        let declarations = registry
-            .entries
-            .iter()
-            .map(|entry| &entry.definition)
-            .collect();
+    pub(crate) fn builtins(settings: &ToolSettings) -> Result<Self> {
+        Ok(Self::new(
+            ToolRegistry::builtins(settings)?,
+            settings.clone(),
+        ))
+    }
+
+    pub(crate) fn build_router(&self, model_supports_tools: bool) -> ToolRouter<'_> {
+        let mut declarations = BTreeMap::new();
+        if self.settings.supports_tool_calls && model_supports_tools {
+            declarations.extend(
+                self.registry
+                    .entries
+                    .iter()
+                    .filter(|(name, _)| self.settings.allows(name))
+                    .map(|(name, entry)| (name.as_str(), &entry.definition)),
+            );
+        }
         ToolRouter {
-            registry,
+            registry: &self.registry,
             declarations,
         }
     }
 }
 
-struct ToolRegistry<'a> {
-    entries: Vec<&'a RegisteredTool>,
-}
-
-impl ToolRegistry<'_> {
-    fn handler(&self, name: &str) -> Option<&dyn Tool> {
-        self.entries
-            .iter()
-            .find(|entry| entry.definition.name == name)
-            .map(|entry| entry.handler.as_ref())
-    }
-}
-
 pub(crate) struct ToolRouter<'a> {
-    registry: ToolRegistry<'a>,
-    declarations: Vec<&'a ToolDefinition>,
+    registry: &'a ToolRegistry,
+    declarations: BTreeMap<&'a str, &'a ToolDefinition>,
 }
 
 impl ToolRouter<'_> {
     pub(crate) fn definitions(&self) -> Vec<ToolDefinition> {
-        self.declarations.iter().copied().cloned().collect()
+        self.declarations.values().copied().cloned().collect()
     }
 
-    pub(crate) async fn execute(&self, call: &ToolCall) -> ToolOutput {
-        if self.declarations.iter().any(|tool| tool.name == call.name)
-            && let Some(handler) = self.registry.handler(&call.name)
-        {
-            return handler.execute(call).await;
+    pub(crate) fn handler(&self, name: &str) -> Option<&dyn Tool> {
+        if !self.declarations.contains_key(name) {
+            return None;
         }
-        ToolOutput {
-            text: format!("unknown tool: {}", call.name),
-            is_error: true,
-        }
+        self.registry.handler(name)
     }
-}
-
-pub struct EchoTool;
-
-impl Tool for EchoTool {
-    fn definition(&self) -> ToolDefinition {
-        ToolDefinition {
-            name: "echo".to_owned(),
-            description: "Return the provided text unchanged.".to_owned(),
-            parameters: serde_json::json!({
-                "type": "object",
-                "properties": { "text": { "type": "string" } },
-                "required": ["text"],
-            }),
-        }
-    }
-
-    fn execute<'a>(&'a self, call: &'a ToolCall) -> ToolFuture<'a> {
-        Box::pin(async move {
-            match serde_json::from_str::<EchoArguments>(&call.arguments) {
-                Ok(args) => ToolOutput {
-                    text: args.text,
-                    is_error: false,
-                },
-                Err(_) => ToolOutput {
-                    text: "echo expects a JSON object with a string text field".to_owned(),
-                    is_error: true,
-                },
-            }
-        })
-    }
-}
-
-#[derive(serde::Deserialize)]
-struct EchoArguments {
-    text: String,
 }
 
 #[cfg(test)]

@@ -1,11 +1,10 @@
 use anyhow::Context;
 use clap::{Parser, Subcommand};
 use harness_core::{
-    Event, HarnessError, Op, RoundId, RoundOutcome, SessionHandle, SessionId,
-    model::{DeepSeekModel, Model},
-    tools::{EchoTool, ToolCatalog, ToolSettings, ToolSetup},
+    Event, HarnessError, Op, RoundId, RoundOutcome, SessionHandle, SessionId, SessionSettings,
+    SessionStore, model::DeepSeekModel,
 };
-use std::{env, future::Future, sync::Arc};
+use std::{env, future::Future, path::PathBuf, sync::Arc};
 use tokio::io::{AsyncBufReadExt, BufReader};
 
 #[derive(Parser)]
@@ -14,7 +13,15 @@ use tokio::io::{AsyncBufReadExt, BufReader};
     version,
     about = "Start an interactive harness session"
 )]
-struct Cli {}
+struct Cli {
+    /// Disable tools for new sessions.
+    #[arg(long, conflicts_with = "allow_tool")]
+    no_tools: bool,
+
+    /// Allow this built-in tool in new sessions. Repeat to allow more tools.
+    #[arg(long, value_name = "NAME")]
+    allow_tool: Vec<String>,
+}
 
 #[derive(Parser)]
 #[command(name = "/", disable_help_subcommand = true)]
@@ -34,25 +41,20 @@ enum Command {
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> anyhow::Result<()> {
-    Cli::parse();
-    let model = Arc::new(
-        DeepSeekModel::new(env::var("DEEPSEEK_API_KEY").ok())
-            .context("initializing the DeepSeek adapter")?,
+    let cli = Cli::parse();
+    let mut settings =
+        SessionSettings::new(env::current_dir().context("reading the workspace path")?);
+    if cli.no_tools || !cli.allow_tool.is_empty() {
+        settings.tools.allowed_tools = Some(cli.allow_tool);
+    }
+    let store = SessionStore::new(
+        env::var_os("MINI_HARNESS_SESSION_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(".mini-harness/sessions")),
     );
-    let mut catalog = ToolCatalog::default();
-    catalog
-        .register(EchoTool)
-        .context("registering built-in tools")?;
-    let tools = Arc::new(ToolSetup::new(
-        catalog,
-        ToolSettings {
-            supports_tool_calls: true,
-            allowed_tools: None,
-        },
-    ));
     // Open a session when the user first submits work or resumes a saved session.
     let mut session_handle = None;
-    let repl_result = run_repl(&mut session_handle, &model, &tools).await;
+    let repl_result = run_repl(&mut session_handle, &store, &settings).await;
     let shutdown_result = match session_handle {
         Some(active_session) => shutdown_session(active_session).await,
         None => Ok(()),
@@ -60,15 +62,20 @@ async fn main() -> anyhow::Result<()> {
     repl_result.and(shutdown_result)
 }
 
-fn current_or_new<'a>(
+fn session_model(settings: &SessionSettings) -> harness_core::Result<Arc<DeepSeekModel>> {
+    DeepSeekModel::with_settings(env::var("DEEPSEEK_API_KEY").ok(), &settings.model).map(Arc::new)
+}
+
+async fn current_or_new<'a>(
     slot: &'a mut Option<SessionHandle>,
-    model: &Arc<impl Model + 'static>,
-    tools: &Arc<ToolSetup>,
+    store: &SessionStore,
+    settings: &SessionSettings,
 ) -> anyhow::Result<&'a mut SessionHandle> {
     match slot {
         Some(session_handle) => Ok(session_handle),
         None => {
-            let session_handle = SessionHandle::new(Arc::clone(model), Arc::clone(tools))
+            let session_handle = SessionHandle::new(store.clone(), settings.clone(), session_model)
+                .await
                 .context("opening a new session")?;
             eprintln!("New session {}", session_handle.session_id());
             Ok(slot.insert(session_handle))
@@ -94,8 +101,8 @@ async fn shutdown_session(mut session_handle: SessionHandle) -> anyhow::Result<(
 
 async fn run_repl(
     slot: &mut Option<SessionHandle>,
-    model: &Arc<impl Model + 'static>,
-    tools: &Arc<ToolSetup>,
+    store: &SessionStore,
+    settings: &SessionSettings,
 ) -> anyhow::Result<()> {
     eprintln!("Type a question, /compact, /cancel ID, /resume [ID], /delete ID or /quit.");
     let mut lines = BufReader::new(tokio::io::stdin()).lines();
@@ -107,7 +114,7 @@ async fn run_repl(
                 let input = line.trim();
                 if input.is_empty() { continue }
                 let Some(command_text) = input.strip_prefix('/') else {
-                    let session_handle = current_or_new(slot, model, tools)?;
+                    let session_handle = current_or_new(slot, store, settings).await?;
                     let submission = session_handle.submit_round(input.to_owned());
                     while_reading_events(session_handle, submission)
                         .await
@@ -126,14 +133,14 @@ async fn run_repl(
                 };
                 match command {
                     Command::Quit => return Ok(()),
-                    Command::Compact => submit_op(current_or_new(slot, model, tools)?, Op::Compact).await?,
+                    Command::Compact => submit_op(current_or_new(slot, store, settings).await?, Op::Compact).await?,
                     Command::Cancel { round_id } => match slot.as_mut() {
                         Some(session_handle) => submit_op(session_handle, Op::Cancel { round_id }).await?,
                         None => eprintln!("No active round"),
                     },
-                    Command::Resume { session_id } => resume(slot, session_id, model, tools).await?,
+                    Command::Resume { session_id } => resume(slot, session_id, store).await?,
                     Command::Delete { session_id } => {
-                        delete_session(slot.as_ref().map(SessionHandle::session_id), session_id);
+                        delete_session(store, slot.as_ref().map(SessionHandle::session_id), session_id).await;
                     }
                 }
             }
@@ -145,13 +152,13 @@ async fn run_repl(
     }
 }
 
-fn delete_session(current: Option<SessionId>, target: SessionId) {
+async fn delete_session(store: &SessionStore, current: Option<SessionId>, target: SessionId) {
     if current == Some(target) {
         eprintln!("Cannot delete the current session");
         return;
     }
 
-    match SessionHandle::delete(target) {
+    match store.delete(target).await {
         Ok(()) => eprintln!("Deleted session {target}"),
         Err(error) => eprintln!("Delete failed: {error}"),
     }
@@ -160,8 +167,7 @@ fn delete_session(current: Option<SessionId>, target: SessionId) {
 async fn resume(
     slot: &mut Option<SessionHandle>,
     target: Option<SessionId>,
-    model: &Arc<impl Model + 'static>,
-    tools: &Arc<ToolSetup>,
+    store: &SessionStore,
 ) -> anyhow::Result<()> {
     let current = slot.as_ref().map(SessionHandle::session_id);
     if let Some(session_handle) = slot.as_mut() {
@@ -173,8 +179,7 @@ async fn resume(
     }
     let target_lookup = match (target, current) {
         (Some(id), _) => Ok(Some(id)),
-        (None, Some(id)) => SessionHandle::latest_except(id),
-        (None, None) => SessionHandle::latest_id(),
+        (None, _) => store.latest(current).await,
     };
     let target_id = match target_lookup {
         Ok(Some(id)) => id,
@@ -192,17 +197,21 @@ async fn resume(
         return Ok(());
     }
 
-    let new_handle = match SessionHandle::get(target_id, Arc::clone(model), Arc::clone(tools)) {
+    let mut new_handle = match SessionHandle::get(store.clone(), target_id, session_model).await {
         Ok(session_handle) => session_handle,
         Err(error) => {
             eprintln!("Resume failed: {error}");
             return Ok(());
         }
     };
+    let transcript = new_handle.take_resume_transcript();
     if let Some(old_handle) = slot.replace(new_handle) {
         shutdown_session(old_handle).await?;
     }
     eprintln!("Resumed session {target_id}");
+    for turn in transcript {
+        println!("You: {}\nAssistant: {}", turn.prompt, turn.reply);
+    }
     Ok(())
 }
 
@@ -235,6 +244,22 @@ fn print_event(event: Event) {
     match event {
         Event::Queued(id) => println!("queued {id}"),
         Event::Started(id) => println!("started {id}"),
+        Event::ToolStarted {
+            id,
+            step,
+            call_id,
+            name,
+        } => {
+            println!("tool started {id} step {step} {call_id} {name}");
+        }
+        Event::ToolFinished {
+            id,
+            step,
+            call_id,
+            outcome,
+        } => {
+            println!("tool finished {id} step {step} {call_id} {outcome:?}");
+        }
         Event::Finished { id, outcome } => match outcome {
             RoundOutcome::Completed(reply) => println!("finished {id} {reply}"),
             RoundOutcome::Cancelled => println!("cancelled {id}"),

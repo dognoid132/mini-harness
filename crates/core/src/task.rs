@@ -10,9 +10,10 @@ use tokio_util::sync::CancellationToken;
 
 use crate::{
     HarnessError, Result,
-    context_manager::HistoryItem,
+    context_manager::{HistoryItem, SummaryCandidate},
     round::{Phase, RoundId, RoundOutcome, RoundState, RunningRound},
     session::Session,
+    tools::ToolScope,
 };
 
 pub(crate) trait SessionTask: Send + Sync + 'static {
@@ -23,11 +24,14 @@ pub(crate) trait SessionTask: Send + Sync + 'static {
 pub(crate) struct TaskContext {
     pub(crate) session: Arc<Session>,
     pub(crate) round_id: RoundId,
+    pub(crate) cancellation: CancellationToken,
+    pub(crate) tool_scope: ToolScope,
 }
 
 pub(crate) struct TaskOutput {
     pub(crate) reply: String,
     pub(crate) history: Vec<HistoryItem>,
+    pub(crate) summary: Option<SummaryCandidate>,
 }
 
 pub(crate) struct RunningTask {
@@ -55,29 +59,62 @@ impl Session {
         let (start, started) = oneshot::channel();
         let cancel = CancellationToken::new();
         let execution_cancel = cancel.clone();
+        let tool_scope = ToolScope::default();
         let context = TaskContext {
             session: Arc::clone(self),
             round_id: id.clone(),
+            cancellation: cancel.clone(),
+            tool_scope: tool_scope.clone(),
         };
-        let execution = tokio::spawn(async move {
+        let mut execution = tokio::spawn(async move {
             started.await.map_err(|source| HarnessError::SignalLost {
                 operation: "the round was started",
                 source,
             })?;
-            tokio::select! {
-                result = task.run(context) => result,
-                _ = execution_cancel.cancelled() => Ok(None),
-            }
+            task.run(context).await
         });
 
         let session = Arc::clone(self);
         let supervised_id = id.clone();
         let supervisor = tokio::spawn(async move {
-            let (outcome, history) = match execution.await {
-                Ok(Ok(Some(output))) => (RoundOutcome::Completed(output.reply), output.history),
-                Ok(Ok(None)) => (RoundOutcome::Cancelled, Vec::new()),
-                Ok(Err(err)) => (RoundOutcome::Failed(err), Vec::new()),
-                Err(err) => (RoundOutcome::Failed(err.into()), Vec::new()),
+            let limits = &session.settings().execution;
+            let joined = tokio::select! {
+                biased;
+                result = &mut execution => result,
+                _ = execution_cancel.cancelled() => {
+                    match tokio::time::timeout(limits.cancel_grace, &mut execution).await {
+                        Ok(result) => result,
+                        Err(_) => {
+                            execution.abort();
+                            execution.await
+                        }
+                    }
+                }
+            };
+            let (mut outcome, history, summary) = match joined {
+                Ok(Ok(Some(output))) => (
+                    RoundOutcome::Completed(output.reply),
+                    output.history,
+                    output.summary,
+                ),
+                Ok(Ok(None)) => (RoundOutcome::Cancelled, Vec::new(), None),
+                Ok(Err(err)) => (RoundOutcome::Failed(err), Vec::new(), None),
+                Err(err) => (RoundOutcome::Failed(err.into()), Vec::new(), None),
+            };
+            let input_rejected = matches!(
+                outcome,
+                RoundOutcome::Failed(HarnessError::ContextBudgetExceeded {
+                    before_first_sample: true,
+                    ..
+                })
+            );
+            let cleanup_failed = match tool_scope.clean_up(limits.cleanup_timeout).await {
+                Ok(()) => false,
+                Err(error) => {
+                    session.block_after_cleanup_failure();
+                    outcome = RoundOutcome::Failed(error);
+                    true
+                }
             };
             let outcome = {
                 let mut active = session
@@ -89,16 +126,29 @@ impl Session {
                 };
                 let cancelling = round.state.phase == Phase::Cancelling;
                 round.state.phase = Phase::Finishing;
-                if cancelling {
+                if cancelling && !cleanup_failed {
                     RoundOutcome::Cancelled
                 } else {
                     outcome
                 }
             };
-            // Once the result is sealed, record history before the next round can start.
-            if matches!(outcome, RoundOutcome::Completed(_)) && !history.is_empty() {
-                session.record_history(history);
-            }
+            let (history, summary) = if matches!(outcome, RoundOutcome::Completed(_)) {
+                (history, summary)
+            } else {
+                (Vec::new(), None)
+            };
+            let outcome = match session
+                .finish_round(&supervised_id, &outcome, history, input_rejected, summary)
+                .await
+            {
+                Ok(()) => outcome,
+                Err(HarnessError::SessionStoreClosed)
+                    if matches!(outcome, RoundOutcome::Failed(_)) =>
+                {
+                    outcome
+                }
+                Err(error) => RoundOutcome::Failed(error),
+            };
             let _ = tx_finished.send(outcome);
         });
         *active = Some(RunningRound {

@@ -1,12 +1,16 @@
-use super::{Session, SessionState, Submission, handler};
+use super::{
+    Session, Submission, handler,
+    store::RoundRequest,
+    tests::{start_record, test_session},
+};
 use crate::{
     HarnessError, Result,
     context_manager::{HistoryItem, ToolCall},
     model::{Model, ModelResponse, Prompt, ScriptedModel, ToolDefinition},
     protocol::{ClientOp, Event, Op},
-    round::{RoundId, RoundOutcome, TurnInput},
+    round::{RoundId, RoundOutcome},
     task::{RegularTask, TaskFinished},
-    tools::{EchoTool, Tool, ToolCatalog, ToolFuture, ToolOutput, ToolSettings, ToolSetup},
+    tools::{EchoTool, Tool, ToolFuture, ToolOutput, ToolRegistry, ToolSettings, ToolSetup},
 };
 use std::sync::Arc;
 use tokio::sync::{Notify, mpsc, oneshot};
@@ -15,6 +19,7 @@ struct ObservedModel {
     script: ScriptedModel,
     prompts: mpsc::Sender<Prompt>,
     pause_at: Option<usize>,
+    supports_tools: bool,
     release: Notify,
 }
 
@@ -28,6 +33,7 @@ impl ObservedModel {
             script: ScriptedModel::with_responses(responses),
             prompts,
             pause_at,
+            supports_tools: true,
             release: Notify::new(),
         });
         (model, rx)
@@ -35,12 +41,12 @@ impl ObservedModel {
 }
 
 impl Model for ObservedModel {
+    fn supports_tool_calls(&self) -> bool {
+        self.supports_tools
+    }
+
     async fn generate(&self, prompt: Prompt) -> Result<ModelResponse> {
-        let request = Prompt {
-            history: Arc::clone(&prompt.history),
-            step: prompt.step,
-            tools: prompt.tools.clone(),
-        };
+        let request = prompt.clone();
         assert!(self.prompts.try_send(request).is_ok());
         if self.pause_at == Some(prompt.step) {
             self.release.notified().await;
@@ -51,7 +57,7 @@ impl Model for ObservedModel {
 
 fn new_session() -> Arc<Session> {
     let (events, _rx) = mpsc::channel(1);
-    Arc::new(Session::new(SessionState::default(), events))
+    test_session(events)
 }
 
 fn call(id: &str, name: &str) -> ToolCall {
@@ -63,15 +69,15 @@ fn call(id: &str, name: &str) -> ToolCall {
     }
 }
 
-fn echo_catalog() -> ToolCatalog {
-    let mut catalog = ToolCatalog::default();
-    catalog.register(EchoTool).unwrap();
-    catalog
+fn echo_registry() -> ToolRegistry {
+    let mut registry = ToolRegistry::default();
+    registry.register(EchoTool).unwrap();
+    registry
 }
 
-fn all_tools(catalog: ToolCatalog) -> Arc<ToolSetup> {
+fn all_tools(registry: ToolRegistry) -> Arc<ToolSetup> {
     Arc::new(ToolSetup::new(
-        catalog,
+        registry,
         ToolSettings {
             supports_tool_calls: true,
             allowed_tools: None,
@@ -79,29 +85,21 @@ fn all_tools(catalog: ToolCatalog) -> Arc<ToolSetup> {
     ))
 }
 
-fn start(
+async fn start(
     session: &Arc<Session>,
     model: Arc<ObservedModel>,
 ) -> (RoundId, oneshot::Receiver<RoundOutcome>) {
-    start_with_tools(session, model, all_tools(echo_catalog()))
+    start_with_tools(session, model, all_tools(echo_registry())).await
 }
 
-fn start_with_tools(
+async fn start_with_tools(
     session: &Arc<Session>,
     model: Arc<ObservedModel>,
     tools: Arc<ToolSetup>,
 ) -> (RoundId, oneshot::Receiver<RoundOutcome>) {
     let id = RoundId::new();
-    let finished = session.spawn_task(
-        id.clone(),
-        RegularTask {
-            input: TurnInput {
-                prompt: "question".to_owned(),
-            },
-            model,
-            tools,
-        },
-    );
+    start_record(session, &id, RoundRequest::Input("question".to_owned())).await;
+    let finished = session.spawn_task(id.clone(), RegularTask { model, tools });
     (id, finished)
 }
 
@@ -121,7 +119,7 @@ async fn final_text_returns_after_one_sample_and_commits_once() {
     let session = new_session();
     let (model, mut prompts) =
         ObservedModel::new([ModelResponse::FinalText("answer".to_owned())], None);
-    let outcome = finish(&session, start(&session, model)).await;
+    let outcome = finish(&session, start(&session, model).await).await;
     assert!(matches!(outcome, RoundOutcome::Completed(reply) if reply == "answer"));
 
     let first = prompts.try_recv().unwrap();
@@ -145,12 +143,12 @@ async fn tool_result_is_included_in_the_second_prompt() {
         let tool_call = call("call-1", name);
         let (model, mut prompts) = ObservedModel::new(
             [
-                ModelResponse::ToolCall(tool_call.clone()),
+                ModelResponse::ToolCalls(tool_call.clone().into()),
                 ModelResponse::FinalText("done".to_owned()),
             ],
             None,
         );
-        let outcome = finish(&session, start(&session, model)).await;
+        let outcome = finish(&session, start(&session, model).await).await;
         assert!(matches!(outcome, RoundOutcome::Completed(reply) if reply == "done"));
 
         let first = prompts.try_recv().unwrap();
@@ -164,7 +162,7 @@ async fn tool_result_is_included_in_the_second_prompt() {
             second.history.as_slice(),
             [
                 HistoryItem::User("question".to_owned()),
-                HistoryItem::ToolCall(tool_call),
+                HistoryItem::ToolCallBatch(tool_call.into()),
                 HistoryItem::ToolResult {
                     call_id: "call-1".to_owned(),
                     text: text.to_owned(),
@@ -181,16 +179,16 @@ async fn sampling_budget_allows_final_text_or_records_the_last_tool_result() {
     for final_text in [false, true] {
         let session = new_session();
         let mut responses: Vec<_> = (1..=7)
-            .map(|step| ModelResponse::ToolCall(call(&format!("call-{step}"), "echo")))
+            .map(|step| ModelResponse::ToolCalls(call(&format!("call-{step}"), "echo").into()))
             .collect();
         responses.push(if final_text {
             ModelResponse::FinalText("last step".to_owned())
         } else {
-            ModelResponse::ToolCall(call("call-8", "echo"))
+            ModelResponse::ToolCalls(call("call-8", "echo").into())
         });
         responses.push(ModelResponse::FinalText("one too many".to_owned()));
         let (model, mut prompts) = ObservedModel::new(responses, None);
-        let outcome = finish(&session, start(&session, model)).await;
+        let outcome = finish(&session, start(&session, model).await).await;
 
         for step in 1..=8 {
             assert_eq!(prompts.try_recv().unwrap().step, step);
@@ -221,12 +219,12 @@ async fn cancellation_keeps_completed_history_and_drops_the_pending_sample() {
     let session = new_session();
     let (model, mut prompts) = ObservedModel::new(
         [
-            ModelResponse::ToolCall(call("completed", "echo")),
+            ModelResponse::ToolCalls(call("completed", "echo").into()),
             ModelResponse::FinalText("must not be committed".to_owned()),
         ],
         Some(2),
     );
-    let running = start(&session, model);
+    let running = start(&session, model).await;
     prompts.recv().await.unwrap();
     let second = prompts.recv().await.unwrap();
     assert_eq!(second.step, 2);
@@ -240,7 +238,7 @@ async fn cancellation_keeps_completed_history_and_drops_the_pending_sample() {
         session.history_snapshot().as_slice(),
         [
             HistoryItem::User("question".to_owned()),
-            HistoryItem::ToolCall(call("completed", "echo")),
+            HistoryItem::ToolCallBatch(call("completed", "echo").into()),
             HistoryItem::ToolResult {
                 call_id: "completed".to_owned(),
                 text: "payload".to_owned(),
@@ -253,7 +251,7 @@ async fn cancellation_keeps_completed_history_and_drops_the_pending_sample() {
 #[tokio::test]
 async fn queued_round_samples_history_after_predecessor_finishes() {
     let (events, _rx_event) = mpsc::channel(16);
-    let session = Arc::new(Session::new(SessionState::default(), events));
+    let session = test_session(events);
     let (tx, rx) = mpsc::channel(4);
     let (model, mut prompts) = ObservedModel::new(
         [
@@ -266,7 +264,7 @@ async fn queued_round_samples_history_after_predecessor_finishes() {
         Arc::clone(&session),
         rx,
         Arc::clone(&model),
-        all_tools(echo_catalog()),
+        all_tools(echo_registry()),
     ));
 
     for input in ["first", "second"] {
@@ -275,7 +273,7 @@ async fn queued_round_samples_history_after_predecessor_finishes() {
             prompt: input.to_owned(),
         };
         assert!(tx.send(Submission::Client { op, reply }).await.is_ok());
-        assert!(receipt.await.unwrap().is_some());
+        assert!(receipt.await.unwrap().unwrap().is_some());
         if input == "first" {
             let first = prompts.recv().await.unwrap();
             assert_eq!(
@@ -311,11 +309,15 @@ impl Tool for TestTool {
         ToolDefinition {
             name: "test_tool".to_owned(),
             description: "Return a fixed test result.".to_owned(),
-            parameters: serde_json::json!({ "type": "object" }),
+            parameters: crate::tools::JsonSchema::object([], &[]),
         }
     }
 
-    fn execute<'a>(&'a self, call: &'a ToolCall) -> ToolFuture<'a> {
+    fn execute<'a>(
+        &'a self,
+        call: &'a ToolCall,
+        _context: &'a crate::tools::ToolExecutionContext,
+    ) -> ToolFuture<'a> {
         Box::pin(async move {
             assert_eq!(call.name, "test_tool");
             if let Some(started) = &self.pause {
@@ -333,18 +335,18 @@ impl Tool for TestTool {
 
 #[tokio::test]
 async fn two_registered_tools_are_declared_and_dispatched_by_name() {
-    let mut catalog = echo_catalog();
-    catalog.register(TestTool::default()).unwrap();
+    let mut registry = echo_registry();
+    registry.register(TestTool::default()).unwrap();
     let session = new_session();
     let (model, mut prompts) = ObservedModel::new(
         [
-            ModelResponse::ToolCall(call("echo-1", "echo")),
-            ModelResponse::ToolCall(call("test-1", "test_tool")),
+            ModelResponse::ToolCalls(call("echo-1", "echo").into()),
+            ModelResponse::ToolCalls(call("test-1", "test_tool").into()),
             ModelResponse::FinalText("done".to_owned()),
         ],
         None,
     );
-    let running = start_with_tools(&session, model, all_tools(catalog));
+    let running = start_with_tools(&session, model, all_tools(registry)).await;
     assert!(matches!(
         finish(&session, running).await,
         RoundOutcome::Completed(reply) if reply == "done"
@@ -368,32 +370,36 @@ async fn two_registered_tools_are_declared_and_dispatched_by_name() {
 
 #[tokio::test]
 async fn model_capability_and_allowlist_control_declaration_and_execution() {
-    for (supports_tool_calls, visible) in [(true, &["test_tool"][..]), (false, &[][..])] {
-        let mut catalog = echo_catalog();
-        catalog.register(TestTool::default()).unwrap();
+    for (configured, model_supports_tools, visible) in [
+        (true, true, &["test_tool"][..]),
+        (true, false, &[][..]),
+        (false, true, &[][..]),
+    ] {
+        let mut registry = echo_registry();
+        registry.register(TestTool::default()).unwrap();
         let tools = Arc::new(ToolSetup::new(
-            catalog,
+            registry,
             ToolSettings {
-                supports_tool_calls,
+                supports_tool_calls: configured,
                 allowed_tools: Some(vec!["test_tool".to_owned()]),
             },
         ));
-        // Attempt a call to a catalog entry disallowed by the current settings.
-        let name = if supports_tool_calls {
+        let name = if configured && model_supports_tools {
             "echo"
         } else {
             "test_tool"
         };
         let hidden = call("hidden", name);
-        let (model, mut prompts) = ObservedModel::new(
+        let (mut model, mut prompts) = ObservedModel::new(
             [
-                ModelResponse::ToolCall(hidden.clone()),
+                ModelResponse::ToolCalls(hidden.clone().into()),
                 ModelResponse::FinalText("done".to_owned()),
             ],
             None,
         );
+        Arc::get_mut(&mut model).unwrap().supports_tools = model_supports_tools;
         let session = new_session();
-        let running = start_with_tools(&session, model, tools);
+        let running = start_with_tools(&session, model, tools).await;
         assert!(matches!(
             finish(&session, running).await,
             RoundOutcome::Completed(reply) if reply == "done"
@@ -406,7 +412,7 @@ async fn model_capability_and_allowlist_control_declaration_and_execution() {
             prompts.try_recv().unwrap().history.as_slice(),
             [
                 HistoryItem::User("question".to_owned()),
-                HistoryItem::ToolCall(hidden),
+                HistoryItem::ToolCallBatch(hidden.into()),
                 HistoryItem::ToolResult {
                     call_id: "hidden".to_owned(),
                     text: format!("unknown tool: {name}"),
@@ -422,24 +428,24 @@ async fn actor_queues_and_cancels_while_a_tool_is_pending() {
     async fn submit(tx: &mpsc::Sender<Submission>, op: ClientOp) -> Option<RoundId> {
         let (reply, receipt) = oneshot::channel();
         assert!(tx.send(Submission::Client { op, reply }).await.is_ok());
-        receipt.await.unwrap()
+        receipt.await.unwrap().unwrap()
     }
 
     let (events, mut rx_event) = mpsc::channel(16);
-    let session = Arc::new(Session::new(SessionState::default(), events));
+    let session = test_session(events);
     let (tx, rx) = mpsc::channel(4);
     let model = ScriptedModel::with_responses([
-        ModelResponse::ToolCall(call("pending", "test_tool")),
+        ModelResponse::ToolCalls(call("pending", "test_tool").into()),
         ModelResponse::FinalText("second reply".to_owned()),
     ]);
     let started = Arc::new(Notify::new());
-    let mut catalog = ToolCatalog::default();
-    catalog
+    let mut registry = ToolRegistry::default();
+    registry
         .register(TestTool {
             pause: Some(Arc::clone(&started)),
         })
         .unwrap();
-    let tools = all_tools(catalog);
+    let tools = all_tools(registry);
     let worker = tokio::spawn(handler::submission_loop(
         Arc::clone(&session),
         rx,
@@ -491,6 +497,12 @@ async fn actor_queues_and_cancels_while_a_tool_is_pending() {
         session.history_snapshot().as_slice(),
         [
             HistoryItem::User("first".to_owned()),
+            HistoryItem::ToolCallBatch(call("pending", "test_tool").into()),
+            HistoryItem::ToolResult {
+                call_id: "pending".to_owned(),
+                text: "tool execution ended before a result was saved (cancelled)".to_owned(),
+                is_error: true,
+            },
             HistoryItem::User("second".to_owned()),
             HistoryItem::Assistant("second reply".to_owned()),
         ],
