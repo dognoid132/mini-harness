@@ -257,8 +257,18 @@ fn print_event(event: Event) {
             step,
             call_id,
             outcome,
+            text,
         } => {
             println!("tool finished {id} step {step} {call_id} {outcome:?}");
+            let mut display = String::with_capacity(text.len());
+            for character in text.chars() {
+                if character.is_control() && !matches!(character, '\n' | '\t') {
+                    display.extend(character.escape_default());
+                } else {
+                    display.push(character);
+                }
+            }
+            println!("{display}");
         }
         Event::Finished { id, outcome } => match outcome {
             RoundOutcome::Completed(reply) => println!("finished {id} {reply}"),

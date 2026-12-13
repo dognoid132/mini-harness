@@ -78,12 +78,11 @@ pub(super) fn record_result(
     session: &str,
     round: &str,
     completion: &ToolCompletion,
-    text: String,
     previous_status: &str,
 ) -> Result<Vec<HistoryItem>> {
     let result = HistoryItem::ToolResult {
         call_id: completion.call_id.clone(),
-        text,
+        text: completion.text.clone(),
         is_error: completion.outcome != ToolCallOutcome::Succeeded,
     };
     let sequence = append(tx, session, round, &result)?;
@@ -189,15 +188,9 @@ pub(super) fn finish_remaining(
             step,
             call_id,
             outcome,
+            text: text.to_owned(),
         };
-        visible.extend(record_result(
-            tx,
-            session,
-            round,
-            &result,
-            text.to_owned(),
-            &status,
-        )?);
+        visible.extend(record_result(tx, session, round, &result, &status)?);
         completed.push(result);
     }
     Ok((visible, completed))

@@ -1,0 +1,32 @@
+(version 1)
+(deny default)
+
+; Paths are kernel-checked after symlink resolution. The workspace is read-only.
+(allow file-read* (subpath (param "WORKSPACE")))
+(allow file-read-metadata (path-ancestors (param "WORKSPACE")))
+(allow file-read* file-map-executable
+  (subpath "/System/Library")
+  (subpath "/usr/lib")
+  (subpath "/bin")
+  (subpath "/usr/bin"))
+(allow file-read*
+  (subpath "/usr/share/locale")
+  (literal "/private/etc/zshenv")
+  (literal "/dev/null")
+  (literal "/dev/urandom")
+  (literal "/"))
+(allow file-write-data (require-all (literal "/dev/null") (vnode-type CHARACTER-DEVICE)))
+(allow sysctl-read)
+(allow process-fork)
+(allow process-info* (target same-sandbox))
+(allow signal (target same-sandbox))
+; Limit executable entry points to the non-interactive shell and local inspection utilities.
+(allow process-exec
+  (literal "/bin/zsh") (literal "/bin/cat") (literal "/bin/ls")
+  (literal "/bin/pwd") (literal "/bin/sleep") (literal "/bin/echo")
+  (literal "/usr/bin/grep") (literal "/usr/bin/find") (literal "/usr/bin/head")
+  (literal "/usr/bin/tail") (literal "/usr/bin/wc") (literal "/usr/bin/sort")
+  (literal "/usr/bin/cut") (literal "/usr/bin/uniq") (literal "/usr/bin/which")
+  (literal "/usr/bin/true") (literal "/usr/bin/false"))
+; Keep loadable shell modules out of the command's capability set.
+(deny file-map-executable (subpath "/usr/lib/zsh"))

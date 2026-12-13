@@ -1,6 +1,12 @@
+#[cfg(unix)]
+mod apply_patch;
 mod echo;
+#[cfg(target_os = "macos")]
+mod exec_command;
 mod execution;
 mod json_schema;
+#[cfg(unix)]
+mod workspace;
 
 pub use echo::EchoTool;
 pub use execution::ToolExecutionContext;
@@ -14,7 +20,7 @@ use std::{
 };
 
 use crate::{
-    HarnessError, Result,
+    HarnessError, Result, SessionSettings,
     model::{ToolCall, ToolDefinition},
 };
 
@@ -22,6 +28,19 @@ pub struct ToolOutput {
     pub text: String,
     pub is_error: bool,
 }
+
+#[cfg(unix)]
+impl ToolOutput {
+    fn error(error: impl std::fmt::Display) -> Self {
+        Self {
+            text: error.to_string(),
+            is_error: true,
+        }
+    }
+}
+
+const EXEC_COMMAND: &str = "exec_command";
+const APPLY_PATCH: &str = "apply_patch";
 
 pub type ToolFuture<'a> = Pin<Box<dyn Future<Output = ToolOutput> + Send + 'a>>;
 
@@ -66,12 +85,37 @@ impl ToolRegistry {
         Ok(())
     }
 
-    fn builtins(settings: &ToolSettings) -> Result<Self> {
+    fn builtins(settings: &SessionSettings) -> Result<Self> {
         let mut registry = Self::default();
-        if settings.allows(EchoTool::NAME) {
+        if settings.tools.allows(EchoTool::NAME) {
             registry.register(EchoTool)?;
         }
+        let exec = settings.tools.explicitly_allows(EXEC_COMMAND);
+        let patch = settings.tools.explicitly_allows(APPLY_PATCH);
+        if exec && !cfg!(target_os = "macos") {
+            return Err(HarnessError::UnsupportedToolPlatform { name: EXEC_COMMAND });
+        }
+        if patch && !cfg!(unix) {
+            return Err(HarnessError::UnsupportedToolPlatform { name: APPLY_PATCH });
+        }
+
+        #[cfg(unix)]
+        if exec || patch {
+            let workspace = std::sync::Arc::new(workspace::Workspace::open(&settings.workspace)?);
+            #[cfg(target_os = "macos")]
+            if exec {
+                exec_command::ExecCommand::ensure_available()?;
+                registry.register(exec_command::ExecCommand {
+                    workspace: std::sync::Arc::clone(&workspace),
+                })?;
+            }
+            if patch {
+                registry.register(apply_patch::ApplyPatch { workspace })?;
+            }
+        }
+
         if let Some(name) = settings
+            .tools
             .allowed_tools
             .iter()
             .flatten()
@@ -90,11 +134,17 @@ impl ToolRegistry {
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ToolSettings {
     pub supports_tool_calls: bool,
-    /// When unset, all built-in tools are allowed.
+    /// When unset, only tools that permit default exposure are enabled.
     pub allowed_tools: Option<Vec<String>>,
 }
 
 impl ToolSettings {
+    fn explicitly_allows(&self, name: &str) -> bool {
+        self.allowed_tools
+            .as_ref()
+            .is_some_and(|allowed| allowed.iter().any(|tool| tool == name))
+    }
+
     fn allows(&self, name: &str) -> bool {
         self.allowed_tools
             .as_ref()
@@ -112,10 +162,10 @@ impl ToolSetup {
         Self { registry, settings }
     }
 
-    pub(crate) fn builtins(settings: &ToolSettings) -> Result<Self> {
+    pub(crate) fn builtins(settings: &SessionSettings) -> Result<Self> {
         Ok(Self::new(
             ToolRegistry::builtins(settings)?,
-            settings.clone(),
+            settings.tools.clone(),
         ))
     }
 
@@ -157,3 +207,6 @@ impl ToolRouter<'_> {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(all(test, unix))]
+mod workspace_tests;

@@ -46,10 +46,7 @@ pub(super) enum Change {
         step: usize,
         call_id: String,
     },
-    ToolResult {
-        completion: ToolCompletion,
-        text: String,
-    },
+    ToolResult(ToolCompletion),
     Finish {
         status: FinalStatus,
         history: Vec<HistoryItem>,
@@ -62,6 +59,7 @@ pub(super) struct ToolCompletion {
     pub(super) step: usize,
     pub(super) call_id: String,
     pub(super) outcome: ToolCallOutcome,
+    pub(super) text: String,
 }
 
 pub(super) struct StoredUpdate {
@@ -415,21 +413,22 @@ impl StoreWriter {
                 tool_batch::start(&tx, &round_id, step, &call_id)?;
                 Vec::new()
             }
-            Change::ToolResult { completion, text } => {
+            Change::ToolResult(completion) => {
                 ensure_running(&tx, &session_id, &round_id)?;
                 let previous_status = if completion.outcome == ToolCallOutcome::Rejected {
                     "pending"
                 } else {
                     "running"
                 };
-                tool_batch::record_result(
+                let items = tool_batch::record_result(
                     &tx,
                     &session_id,
                     &round_id,
                     &completion,
-                    text,
                     previous_status,
-                )?
+                )?;
+                tool_completions.push(completion);
+                items
             }
             Change::Finish {
                 status,

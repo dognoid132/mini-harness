@@ -35,6 +35,7 @@ pub enum Event {
         step: usize,
         call_id: String,
         outcome: ToolCallOutcome,
+        text: String,
     },
     Finished {
         id: RoundId,
