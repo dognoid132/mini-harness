@@ -269,25 +269,18 @@ impl Session {
         outcome: ToolCallOutcome,
         text: String,
     ) -> Result<()> {
-        self.commit(
-            id,
-            Change::ToolResult {
-                completion: ToolCompletion {
+        let completed = self
+            .write(
+                id,
+                Change::ToolResult(ToolCompletion {
                     step,
-                    call_id: call_id.clone(),
+                    call_id,
                     outcome,
-                },
-                text,
-            },
-        )
-        .await?;
-        self.emit(Event::ToolFinished {
-            id: id.clone(),
-            step,
-            call_id,
-            outcome,
-        })
-        .await;
+                    text,
+                }),
+            )
+            .await?;
+        self.emit_tool_completions(id, completed).await;
         Ok(())
     }
 
@@ -310,16 +303,21 @@ impl Session {
                 },
             )
             .await?;
+        self.emit_tool_completions(id, completed).await;
+        Ok(())
+    }
+
+    async fn emit_tool_completions(&self, id: &RoundId, completed: Vec<ToolCompletion>) {
         for call in completed {
             self.emit(Event::ToolFinished {
                 id: id.clone(),
                 step: call.step,
                 call_id: call.call_id,
                 outcome: call.outcome,
+                text: call.text,
             })
             .await;
         }
-        Ok(())
     }
 
     fn cancel_active_after_storage_failure(&self) {

@@ -85,7 +85,7 @@ impl SessionHandle {
         model: impl FnOnce(&SessionSettings) -> Result<Arc<M>>,
     ) -> Result<Self> {
         Self::open_with_services(store, start, |settings| {
-            let tools = ToolSetup::builtins(&settings.tools)?;
+            let tools = ToolSetup::builtins(settings)?;
             Ok((model(settings)?, Arc::new(tools)))
         })
         .await

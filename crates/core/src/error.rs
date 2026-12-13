@@ -65,6 +65,9 @@ pub enum HarnessError {
     #[error("unknown tool in session settings: {name}")]
     UnknownConfiguredTool { name: String },
 
+    #[error("tool {name} is unavailable on this operating system")]
+    UnsupportedToolPlatform { name: &'static str },
+
     #[error("the model requested {count} tools in one step (limit {limit})")]
     TooManyToolCalls { count: usize, limit: usize },
 
