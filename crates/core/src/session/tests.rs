@@ -81,6 +81,7 @@ async fn round_input_and_compact_run_in_order_and_only_round_input_writes_histor
             ToolRegistry::default(),
             ToolSettings {
                 supports_tool_calls: false,
+                mode: Default::default(),
                 allowed_tools: None,
             },
         )),

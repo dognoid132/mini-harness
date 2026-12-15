@@ -1,4 +1,4 @@
-use std::sync::Arc;
+use std::{collections::BTreeSet, sync::Arc};
 
 use super::{SessionTask, TaskContext, TaskOutput};
 use crate::{
@@ -42,7 +42,7 @@ impl<M: Model + 'static> SessionTask for CompactTask<M> {
             text,
             settings.instructions.clone(),
             self.tools
-                .build_router(self.model.supports_tool_calls())
+                .build_router(self.model.supports_tool_calls(), &BTreeSet::new())
                 .definitions(),
         )?;
         let reply = match (over_budget, has_more) {

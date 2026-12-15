@@ -6,7 +6,7 @@ use crate::{
     task::{RunningTask, TaskContext, TaskOutput},
     tools::ToolSetup,
 };
-use std::{fmt, str::FromStr};
+use std::{collections::BTreeSet, fmt, str::FromStr};
 use uuid::Uuid;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -66,8 +66,9 @@ pub(crate) async fn run_round(
     model: &impl Model,
     tools: &ToolSetup,
 ) -> Result<Option<TaskOutput>> {
+    let mut discovered = BTreeSet::new();
     for number in 1..=round.max_steps {
-        match run_step(context, round, number, model, tools).await? {
+        match run_step(context, round, number, model, tools, &discovered).await? {
             StepOutcome::Finished(reply) => {
                 return Ok(Some(TaskOutput {
                     history: vec![HistoryItem::Assistant(reply.clone())],
@@ -75,7 +76,9 @@ pub(crate) async fn run_round(
                     reply,
                 }));
             }
-            StepOutcome::Continue => {}
+            StepOutcome::Continue {
+                discovered: matches,
+            } => discovered.extend(matches),
             StepOutcome::Cancelled => return Ok(None),
         }
     }

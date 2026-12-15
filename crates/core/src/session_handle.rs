@@ -123,7 +123,7 @@ impl SessionHandle {
         })
     }
 
-    /// Returns the queued round ID for Ask and Compact, or None for Cancel and Shutdown.
+    /// Returns the queued round ID for Ask and Compact, or None for control operations.
     /// The caller can keep reading events while the handler acknowledges the request.
     pub fn submit(&self, op: ClientOp) -> impl Future<Output = Result<Option<RoundId>>> + use<> {
         let sender = self.io.tx_submission.clone();

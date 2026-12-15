@@ -1,6 +1,6 @@
 mod deepseek;
 
-pub use crate::context_manager::{HistoryItem, ToolBatch, ToolCall};
+pub use crate::context_manager::{HistoryItem, RoundInterruption, ToolBatch, ToolCall};
 pub use deepseek::DeepSeekModel;
 
 use crate::{Result, tools::JsonSchema};

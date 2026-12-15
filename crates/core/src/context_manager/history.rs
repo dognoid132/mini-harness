@@ -5,6 +5,7 @@ use std::sync::Arc;
 pub enum HistoryItem {
     User(String),
     Assistant(String),
+    RoundInterrupted(RoundInterruption),
     ToolCall(ToolCall),
     ToolCallBatch(ToolBatch),
     ToolResult {
@@ -12,6 +13,13 @@ pub enum HistoryItem {
         text: String,
         is_error: bool,
     },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RoundInterruption {
+    Cancelled,
+    Incomplete,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -76,7 +84,6 @@ pub(crate) struct ContextSnapshot {
 
 pub(crate) struct ContextManager {
     snapshot: ContextSnapshot,
-    previous_round_cancelled: bool,
 }
 
 impl ContextManager {
@@ -87,7 +94,6 @@ impl ContextManager {
                 dialogues: Arc::new(history.dialogues),
                 summary,
             },
-            previous_round_cancelled: history.previous_round_cancelled,
         }
     }
 
@@ -121,20 +127,6 @@ impl ContextManager {
         if let Some(summary) = update.summary {
             snapshot.summary = Some(summary);
         }
-    }
-
-    pub(crate) fn instructions_for_next_dialogue(
-        &mut self,
-        instructions: Option<&str>,
-    ) -> Option<String> {
-        const NOTICE: &str = "上一轮已取消。";
-        if !std::mem::take(&mut self.previous_round_cancelled) {
-            return instructions.map(str::to_owned);
-        }
-        Some(match instructions {
-            Some(instructions) if !instructions.is_empty() => format!("{instructions}\n\n{NOTICE}"),
-            _ => NOTICE.to_owned(),
-        })
     }
 
     pub(crate) fn snapshot(&self) -> ContextSnapshot {

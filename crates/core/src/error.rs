@@ -92,6 +92,9 @@ pub enum HarnessError {
     #[error("session {0} is already open")]
     SessionInUse(crate::SessionId),
 
+    #[error("session is busy; wait for all rounds to finish before changing settings")]
+    SessionBusy,
+
     #[error("cannot open session workspace {}: {source}", path.display())]
     SessionWorkspace {
         path: std::path::PathBuf,

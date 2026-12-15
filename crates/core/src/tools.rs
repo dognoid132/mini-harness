@@ -5,6 +5,7 @@ mod echo;
 mod exec_command;
 mod execution;
 mod json_schema;
+mod tool_search;
 #[cfg(unix)]
 mod workspace;
 
@@ -14,9 +15,10 @@ pub(crate) use execution::ToolScope;
 pub use json_schema::JsonSchema;
 
 use std::{
-    collections::{BTreeMap, btree_map::Entry},
+    collections::{BTreeMap, BTreeSet, btree_map::Entry},
     future::Future,
     pin::Pin,
+    sync::Arc,
 };
 
 use crate::{
@@ -29,7 +31,6 @@ pub struct ToolOutput {
     pub is_error: bool,
 }
 
-#[cfg(unix)]
 impl ToolOutput {
     fn error(error: impl std::fmt::Display) -> Self {
         Self {
@@ -53,9 +54,21 @@ pub trait Tool: Send + Sync {
     ) -> ToolFuture<'a>;
 }
 
+#[derive(PartialEq, Eq)]
+enum ToolExposure {
+    Direct,
+    Deferred,
+}
+
+enum RegisteredHandler {
+    Tool(Box<dyn Tool>),
+    Search,
+}
+
 struct RegisteredTool {
     definition: ToolDefinition,
-    handler: Box<dyn Tool>,
+    handler: RegisteredHandler,
+    exposure: ToolExposure,
 }
 
 #[derive(Default)]
@@ -65,7 +78,27 @@ pub struct ToolRegistry {
 
 impl ToolRegistry {
     pub fn register(&mut self, tool: impl Tool + 'static) -> Result<()> {
-        let definition = tool.definition();
+        self.register_with_exposure(tool, ToolExposure::Direct)
+    }
+
+    fn register_with_exposure(
+        &mut self,
+        tool: impl Tool + 'static,
+        exposure: ToolExposure,
+    ) -> Result<()> {
+        self.insert(
+            tool.definition(),
+            RegisteredHandler::Tool(Box::new(tool)),
+            exposure,
+        )
+    }
+
+    fn insert(
+        &mut self,
+        definition: ToolDefinition,
+        handler: RegisteredHandler,
+        exposure: ToolExposure,
+    ) -> Result<()> {
         let name = definition.name.clone();
         let Entry::Vacant(entry) = self.entries.entry(name) else {
             return Err(HarnessError::DuplicateToolName {
@@ -80,7 +113,8 @@ impl ToolRegistry {
         }
         entry.insert(RegisteredTool {
             definition,
-            handler: Box::new(tool),
+            handler,
+            exposure,
         });
         Ok(())
     }
@@ -110,7 +144,10 @@ impl ToolRegistry {
                 })?;
             }
             if patch {
-                registry.register(apply_patch::ApplyPatch { workspace })?;
+                registry.register_with_exposure(
+                    apply_patch::ApplyPatch { workspace },
+                    ToolExposure::Deferred,
+                )?;
             }
         }
 
@@ -123,17 +160,55 @@ impl ToolRegistry {
         {
             return Err(HarnessError::UnknownConfiguredTool { name: name.clone() });
         }
+        if registry
+            .entries
+            .values()
+            .any(|entry| entry.exposure == ToolExposure::Deferred)
+        {
+            registry.insert(
+                tool_search::definition(),
+                RegisteredHandler::Search,
+                ToolExposure::Direct,
+            )?;
+        }
         Ok(registry)
     }
+}
 
-    fn handler(&self, name: &str) -> Option<&dyn Tool> {
-        self.entries.get(name).map(|entry| entry.handler.as_ref())
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ToolMode {
+    #[default]
+    Direct,
+    OnDemand,
+}
+
+impl std::fmt::Display for ToolMode {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(match self {
+            Self::Direct => "direct",
+            Self::OnDemand => "on-demand",
+        })
+    }
+}
+
+impl std::str::FromStr for ToolMode {
+    type Err = &'static str;
+
+    fn from_str(value: &str) -> std::result::Result<Self, Self::Err> {
+        match value {
+            "direct" => Ok(Self::Direct),
+            "on-demand" => Ok(Self::OnDemand),
+            _ => Err("tool mode must be direct or on-demand"),
+        }
     }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ToolSettings {
     pub supports_tool_calls: bool,
+    #[serde(default)]
+    pub mode: ToolMode,
     /// When unset, only tools that permit default exposure are enabled.
     pub allowed_tools: Option<Vec<String>>,
 }
@@ -153,13 +228,26 @@ impl ToolSettings {
 }
 
 pub(crate) struct ToolSetup {
-    registry: ToolRegistry,
+    registry: Arc<ToolRegistry>,
     settings: ToolSettings,
 }
 
 impl ToolSetup {
     pub(crate) fn new(registry: ToolRegistry, settings: ToolSettings) -> Self {
-        Self { registry, settings }
+        Self {
+            registry: Arc::new(registry),
+            settings,
+        }
+    }
+
+    pub(crate) fn with_mode(&self, mode: ToolMode) -> Self {
+        Self {
+            registry: Arc::clone(&self.registry),
+            settings: ToolSettings {
+                mode,
+                ..self.settings.clone()
+            },
+        }
     }
 
     pub(crate) fn builtins(settings: &SessionSettings) -> Result<Self> {
@@ -169,39 +257,85 @@ impl ToolSetup {
         ))
     }
 
-    pub(crate) fn build_router(&self, model_supports_tools: bool) -> ToolRouter<'_> {
-        let mut declarations = BTreeMap::new();
+    pub(crate) fn build_router(
+        &self,
+        model_supports_tools: bool,
+        discovered: &BTreeSet<String>,
+    ) -> ToolRouter<'_> {
+        let mut visible = BTreeMap::new();
+        let mut candidates = Vec::new();
         if self.settings.supports_tool_calls && model_supports_tools {
-            declarations.extend(
-                self.registry
-                    .entries
-                    .iter()
-                    .filter(|(name, _)| self.settings.allows(name))
-                    .map(|(name, entry)| (name.as_str(), &entry.definition)),
-            );
+            let on_demand = self.settings.mode == ToolMode::OnDemand;
+            for (name, entry) in &self.registry.entries {
+                if matches!(entry.handler, RegisteredHandler::Search) || !self.settings.allows(name)
+                {
+                    continue;
+                }
+                if on_demand && entry.exposure == ToolExposure::Deferred {
+                    candidates.push(&entry.definition);
+                    if !discovered.contains(name) {
+                        continue;
+                    }
+                }
+                visible.insert(name.as_str(), entry);
+            }
+            if !candidates.is_empty()
+                && let Some(search) = self.registry.entries.get(tool_search::NAME)
+            {
+                visible.insert(tool_search::NAME, search);
+            }
         }
         ToolRouter {
-            registry: &self.registry,
-            declarations,
+            visible,
+            candidates,
         }
     }
 }
 
 pub(crate) struct ToolRouter<'a> {
-    registry: &'a ToolRegistry,
-    declarations: BTreeMap<&'a str, &'a ToolDefinition>,
+    visible: BTreeMap<&'a str, &'a RegisteredTool>,
+    candidates: Vec<&'a ToolDefinition>,
 }
 
 impl ToolRouter<'_> {
     pub(crate) fn definitions(&self) -> Vec<ToolDefinition> {
-        self.declarations.values().copied().cloned().collect()
+        self.visible
+            .values()
+            .map(|entry| entry.definition.clone())
+            .collect()
     }
 
-    pub(crate) fn handler(&self, name: &str) -> Option<&dyn Tool> {
-        if !self.declarations.contains_key(name) {
-            return None;
+    pub(crate) fn handler(&self, name: &str) -> Option<RoutedTool<'_>> {
+        match &self.visible.get(name)?.handler {
+            RegisteredHandler::Tool(handler) => Some(RoutedTool::Tool(handler.as_ref())),
+            RegisteredHandler::Search => Some(RoutedTool::Search(&self.candidates)),
         }
-        self.registry.handler(name)
+    }
+}
+
+pub(crate) enum RoutedTool<'a> {
+    Tool(&'a dyn Tool),
+    Search(&'a [&'a ToolDefinition]),
+}
+
+pub(crate) struct InvocationOutput {
+    pub(crate) output: ToolOutput,
+    pub(crate) discovered: Vec<String>,
+}
+
+impl RoutedTool<'_> {
+    pub(crate) async fn execute(
+        &self,
+        call: &ToolCall,
+        context: &ToolExecutionContext,
+    ) -> InvocationOutput {
+        match self {
+            Self::Tool(handler) => InvocationOutput {
+                output: handler.execute(call, context).await,
+                discovered: Vec::new(),
+            },
+            Self::Search(candidates) => tool_search::execute(&call.arguments, candidates),
+        }
     }
 }
 
@@ -210,3 +344,6 @@ mod tests;
 
 #[cfg(all(test, unix))]
 mod workspace_tests;
+
+#[cfg(all(test, unix))]
+mod discovery_tests;

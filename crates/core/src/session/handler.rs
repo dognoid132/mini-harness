@@ -8,7 +8,7 @@ use crate::{
     protocol::{ClientOp, Event, Op},
     round::{RoundId, RoundOutcome},
     task::{CompactTask, RegularTask, TaskFinished},
-    tools::ToolSetup,
+    tools::{ToolMode, ToolSetup},
 };
 use std::{collections::VecDeque, sync::Arc};
 use tokio::sync::{mpsc, oneshot};
@@ -17,7 +17,7 @@ pub(super) async fn submission_loop(
     session: Arc<Session>,
     mut rx: mpsc::Receiver<Submission>,
     model: Arc<impl Model + 'static>,
-    tools: Arc<ToolSetup>,
+    mut tools: Arc<ToolSetup>,
 ) {
     let mut pending: VecDeque<(RoundId, RoundRequest)> = VecDeque::new();
     let mut completion = None;
@@ -69,7 +69,7 @@ pub(super) async fn submission_loop(
                         queue_round(&session, &mut pending, RoundRequest::Input(prompt), reply).await;
                     }
                     Some(Submission::Client { op: ClientOp::Op(op), reply }) => {
-                        handle_op(&session, &mut pending, &mut rx, op, reply).await;
+                        handle_op(&session, &mut pending, &mut rx, &mut tools, op, reply).await;
                     }
                     Some(Submission::IsIdle(reply)) => {
                         let _ = reply.send(pending.is_empty() && !session.has_active_round());
@@ -111,11 +111,20 @@ async fn handle_op(
     session: &Session,
     pending: &mut VecDeque<(RoundId, RoundRequest)>,
     rx: &mut mpsc::Receiver<Submission>,
+    tools: &mut Arc<ToolSetup>,
     op: Op,
     reply: oneshot::Sender<Result<Option<RoundId>>>,
 ) {
     match op {
         Op::Compact => queue_round(session, pending, RoundRequest::Compact, reply).await,
+        Op::SetToolMode { mode } => {
+            let result = if !pending.is_empty() || session.has_active_round() {
+                Err(HarnessError::SessionBusy)
+            } else {
+                set_tool_mode(session, tools, mode).await
+            };
+            let _ = reply.send(result.map(|()| None));
+        }
         Op::Cancel { round_id } => {
             let accepted = session.request_cancel(&round_id);
             let _ = reply.send(Ok(None));
@@ -128,6 +137,23 @@ async fn handle_op(
             let _ = reply.send(Ok(None));
         }
     }
+}
+
+async fn set_tool_mode(
+    session: &Session,
+    tools: &mut Arc<ToolSetup>,
+    mode: ToolMode,
+) -> Result<()> {
+    let current = session.settings();
+    if current.tools.mode == mode {
+        return Ok(());
+    }
+    let mut settings = (*current).clone();
+    settings.tools.mode = mode;
+    let next_tools = Arc::new(tools.with_mode(mode));
+    session.save_settings(settings).await?;
+    *tools = next_tools;
+    Ok(())
 }
 
 async fn wait_for_completion(

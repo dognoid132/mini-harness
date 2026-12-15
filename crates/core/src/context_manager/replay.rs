@@ -1,6 +1,6 @@
 use crate::{HarnessError, Result, RoundId};
 
-use super::{Dialogue, HistoryItem};
+use super::{Dialogue, HistoryItem, RoundInterruption};
 
 #[derive(Debug, PartialEq, Eq)]
 pub struct ConversationTurn {
@@ -38,7 +38,6 @@ pub(crate) struct RestoredHistory {
     pub(crate) items: Vec<HistoryItem>,
     pub(crate) dialogues: Vec<Dialogue>,
     pub(crate) transcript: Vec<ConversationTurn>,
-    pub(crate) previous_round_cancelled: bool,
 }
 
 impl RestoredHistory {
@@ -53,11 +52,6 @@ impl RestoredHistory {
         if matches!(status, SavedRoundStatus::Queued) {
             return Ok(());
         }
-        self.previous_round_cancelled = matches!(
-            status,
-            SavedRoundStatus::Running | SavedRoundStatus::Cancelled
-        );
-
         if matches!(status, SavedRoundStatus::Completed) {
             let (Some(HistoryItem::User(prompt)), Some(HistoryItem::Assistant(reply))) =
                 (items.first(), items.last())
@@ -77,7 +71,11 @@ impl RestoredHistory {
         let mut items = items.into_iter().peekable();
         while let Some(item) = items.next() {
             match &item {
-                HistoryItem::User(_) | HistoryItem::Assistant(_) => self.items.push(item),
+                HistoryItem::User(_)
+                | HistoryItem::Assistant(_)
+                | HistoryItem::RoundInterrupted(_) => {
+                    self.items.push(item);
+                }
                 HistoryItem::ToolCall(call) => {
                     let paired = items.next_if(|next| {
                         matches!(
@@ -116,6 +114,10 @@ impl RestoredHistory {
                 }
                 HistoryItem::ToolResult { .. } => {}
             }
+        }
+        if matches!(status, SavedRoundStatus::Running) {
+            self.items
+                .push(HistoryItem::RoundInterrupted(RoundInterruption::Incomplete));
         }
         let end = self.items.len();
         if end > start {

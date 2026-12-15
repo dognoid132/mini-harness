@@ -52,7 +52,7 @@ impl FromStr for SessionId {
 pub(crate) struct Session {
     pub(crate) active_round: Mutex<Option<RunningRound>>,
     tx_event: mpsc::Sender<Event>,
-    settings: SessionSettings,
+    settings: Mutex<Arc<SessionSettings>>,
     history: Arc<Mutex<ContextManager>>,
     writes: mpsc::Sender<WriteMessage>,
     storage_failed: Arc<AtomicBool>,
@@ -68,12 +68,32 @@ pub(crate) enum Submission {
 }
 
 enum WriteMessage {
+    Settings {
+        settings: Arc<SessionSettings>,
+        reply: oneshot::Sender<Result<()>>,
+    },
     Commit {
         id: RoundId,
         change: Change,
         reply: oneshot::Sender<Result<Vec<ToolCompletion>>>,
     },
     Close,
+}
+
+fn process_write<T>(
+    failed: &AtomicBool,
+    reply: oneshot::Sender<Result<T>>,
+    write: impl FnOnce() -> Result<T>,
+) {
+    let result = if failed.load(Ordering::Acquire) {
+        Err(HarnessError::SessionStoreClosed)
+    } else {
+        write()
+    };
+    if result.is_err() {
+        failed.store(true, Ordering::Release);
+    }
+    let _ = reply.send(result);
 }
 
 pub(crate) enum SessionStart {
@@ -152,29 +172,30 @@ impl Session {
         let writer_history = Arc::clone(&history);
         let writer_failed = Arc::clone(&storage_failed);
         let worker = tokio::task::spawn_blocking(move || {
-            while let Some(WriteMessage::Commit { id, change, reply }) = pending.blocking_recv() {
-                let result = if writer_failed.load(Ordering::Acquire) {
-                    Err(HarnessError::SessionStoreClosed)
-                } else {
-                    writer.apply(&id, change).map(|update| {
-                        writer_history
-                            .lock()
-                            .expect("history mutex poisoned")
-                            .apply(update.history);
-                        update.tool_completions
-                    })
-                };
-                if result.is_err() {
-                    writer_failed.store(true, Ordering::Release);
+            while let Some(message) = pending.blocking_recv() {
+                match message {
+                    WriteMessage::Commit { id, change, reply } => {
+                        process_write(&writer_failed, reply, || {
+                            let update = writer.apply(&id, change)?;
+                            writer_history
+                                .lock()
+                                .expect("history mutex poisoned")
+                                .apply(update.history);
+                            Ok(update.tool_completions)
+                        });
+                    }
+                    WriteMessage::Settings { settings, reply } => {
+                        process_write(&writer_failed, reply, || writer.save_settings(&settings));
+                    }
+                    WriteMessage::Close => break,
                 }
-                let _ = reply.send(result);
             }
         });
         (
             Arc::new(Self {
                 active_round: Mutex::new(None),
                 tx_event,
-                settings,
+                settings: Mutex::new(Arc::new(settings)),
                 history,
                 writes,
                 storage_failed,
@@ -184,8 +205,26 @@ impl Session {
         )
     }
 
-    pub(crate) fn settings(&self) -> &SessionSettings {
-        &self.settings
+    pub(crate) fn settings(&self) -> Arc<SessionSettings> {
+        Arc::clone(&self.settings.lock().expect("settings mutex poisoned"))
+    }
+
+    async fn save_settings(&self, settings: SessionSettings) -> Result<()> {
+        settings.validate()?;
+        let settings = Arc::new(settings);
+        let (reply, receipt) = oneshot::channel();
+        self.writes
+            .send(WriteMessage::Settings {
+                settings: Arc::clone(&settings),
+                reply,
+            })
+            .await
+            .map_err(|_| HarnessError::SessionStoreClosed)?;
+        receipt
+            .await
+            .map_err(|_| HarnessError::SessionStoreClosed)??;
+        *self.settings.lock().expect("settings mutex poisoned") = settings;
+        Ok(())
     }
 
     fn has_active_round(&self) -> bool {
@@ -203,13 +242,6 @@ impl Session {
 
     pub(crate) fn block_after_cleanup_failure(&self) {
         self.cleanup_failed.store(true, Ordering::Release);
-    }
-
-    pub(crate) fn instructions_for_next_dialogue(&self) -> Option<String> {
-        self.history
-            .lock()
-            .expect("history mutex poisoned")
-            .instructions_for_next_dialogue(self.settings.instructions.as_deref())
     }
 
     #[cfg(test)]

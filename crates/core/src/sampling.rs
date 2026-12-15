@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 
 use crate::{
     Event, HarnessError, Result, ToolCallOutcome,
@@ -10,7 +10,7 @@ use crate::{
 
 pub(crate) enum StepOutcome {
     Finished(String),
-    Continue,
+    Continue { discovered: Vec<String> },
     Cancelled,
 }
 
@@ -20,9 +20,10 @@ pub(crate) async fn run_step(
     number: usize,
     model: &impl Model,
     tools: &ToolSetup,
+    discovered: &BTreeSet<String>,
 ) -> Result<StepOutcome> {
     let session = &context.session;
-    let router = tools.build_router(model.supports_tool_calls());
+    let router = tools.build_router(model.supports_tool_calls(), discovered);
     let limits = &session.settings().context;
     let prompt = session.context_snapshot().chat_prompt(
         round.instructions.clone(),
@@ -59,6 +60,7 @@ pub(crate) async fn run_step(
         .record_tool_batch(&round.id, number, batch.clone())
         .await?;
 
+    let mut discoveries = Vec::new();
     for call in batch.calls {
         if !session.is_round_running(&round.id) {
             return Ok(StepOutcome::Cancelled);
@@ -127,19 +129,32 @@ pub(crate) async fn run_step(
         let Some(result) = result else {
             return Ok(StepOutcome::Cancelled);
         };
-        let (status, text) = match result {
-            Ok(output) if output.is_error => (ToolCallOutcome::Failed, output.text),
-            Ok(output) => (ToolCallOutcome::Succeeded, output.text),
+        let (status, text, discovered) = match result {
+            Ok(result) if result.output.is_error => {
+                (ToolCallOutcome::Failed, result.output.text, Vec::new())
+            }
+            Ok(result) => (
+                ToolCallOutcome::Succeeded,
+                result.output.text,
+                result.discovered,
+            ),
             Err(_) => (
                 ToolCallOutcome::TimedOut,
                 "tool execution timed out".to_owned(),
+                Vec::new(),
             ),
         };
         session
             .record_tool_result(&round.id, number, call.id, status, text)
             .await?;
+        discoveries.extend(discovered);
     }
-    Ok(StepOutcome::Continue)
+    if !session.is_round_running(&round.id) {
+        return Ok(StepOutcome::Cancelled);
+    }
+    Ok(StepOutcome::Continue {
+        discovered: discoveries,
+    })
 }
 
 fn validate_batch(batch: &ToolBatch, limit: usize) -> Result<()> {
