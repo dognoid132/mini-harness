@@ -6,7 +6,7 @@ use super::{
 use crate::{
     HarnessError, Result,
     context_manager::{HistoryItem, ToolCall},
-    model::{Model, ModelResponse, Prompt, ScriptedModel, ToolDefinition},
+    model::{Model, ModelResponse, Prompt, RoundInterruption, ScriptedModel, ToolDefinition},
     protocol::{ClientOp, Event, Op},
     round::{RoundId, RoundOutcome},
     task::{RegularTask, TaskFinished},
@@ -55,6 +55,58 @@ impl Model for ObservedModel {
     }
 }
 
+#[tokio::test]
+async fn tool_mode_change_is_rejected_while_running_or_queued() {
+    use crate::{SessionHandle, SessionSettings, SessionStore, tools::ToolMode};
+
+    let temp = tempfile::tempdir().unwrap();
+    let store = SessionStore::new(temp.path().join("sessions"));
+    let mut settings = SessionSettings::new(temp.path().to_owned());
+    settings.tools.allowed_tools = Some(Vec::new());
+    let (model, mut prompts) = ObservedModel::new(
+        ["one", "two"].map(|text| ModelResponse::FinalText(text.to_owned())),
+        Some(1),
+    );
+    let mut handle =
+        SessionHandle::new(store.clone(), settings.clone(), |_| Ok(Arc::clone(&model)))
+            .await
+            .unwrap();
+    let id = handle.session_id();
+    let change = || Op::SetToolMode {
+        mode: ToolMode::OnDemand,
+    };
+    handle.submit_round("one".to_owned()).await.unwrap();
+    assert!(prompts.recv().await.unwrap().tools.is_empty());
+    assert!(matches!(
+        handle.submit_op(change()).await,
+        Err(HarnessError::SessionBusy)
+    ));
+    handle.submit_round("two".to_owned()).await.unwrap();
+    assert!(matches!(
+        handle.submit_op(change()).await,
+        Err(HarnessError::SessionBusy)
+    ));
+    model.release.notify_one();
+    assert!(prompts.recv().await.unwrap().tools.is_empty());
+    model.release.notify_one();
+    let mut finished = 0;
+    while finished < 2 {
+        if let Event::Finished { outcome, .. } = handle.next_event().await.unwrap() {
+            assert!(matches!(outcome, RoundOutcome::Completed(_)));
+            finished += 1;
+        }
+    }
+    handle.join().await.unwrap();
+    let resumed = SessionHandle::get(store, id, |saved| {
+        assert_eq!(saved, &settings);
+        Ok(Arc::new(ScriptedModel::default()))
+    })
+    .await
+    .unwrap();
+    resumed.submit_op(change()).await.unwrap();
+    resumed.join().await.unwrap();
+}
+
 fn new_session() -> Arc<Session> {
     let (events, _rx) = mpsc::channel(1);
     test_session(events)
@@ -80,6 +132,7 @@ fn all_tools(registry: ToolRegistry) -> Arc<ToolSetup> {
         registry,
         ToolSettings {
             supports_tool_calls: true,
+            mode: Default::default(),
             allowed_tools: None,
         },
     ))
@@ -244,6 +297,7 @@ async fn cancellation_keeps_completed_history_and_drops_the_pending_sample() {
                 text: "payload".to_owned(),
                 is_error: false
             },
+            HistoryItem::RoundInterrupted(RoundInterruption::Cancelled),
         ],
     );
 }
@@ -381,6 +435,7 @@ async fn model_capability_and_allowlist_control_declaration_and_execution() {
             registry,
             ToolSettings {
                 supports_tool_calls: configured,
+                mode: Default::default(),
                 allowed_tools: Some(vec!["test_tool".to_owned()]),
             },
         ));
@@ -434,10 +489,13 @@ async fn actor_queues_and_cancels_while_a_tool_is_pending() {
     let (events, mut rx_event) = mpsc::channel(16);
     let session = test_session(events);
     let (tx, rx) = mpsc::channel(4);
-    let model = ScriptedModel::with_responses([
-        ModelResponse::ToolCalls(call("pending", "test_tool").into()),
-        ModelResponse::FinalText("second reply".to_owned()),
-    ]);
+    let (model, mut prompts) = ObservedModel::new(
+        [
+            ModelResponse::ToolCalls(call("pending", "test_tool").into()),
+            ModelResponse::FinalText("second reply".to_owned()),
+        ],
+        None,
+    );
     let started = Arc::new(Notify::new());
     let mut registry = ToolRegistry::default();
     registry
@@ -449,7 +507,7 @@ async fn actor_queues_and_cancels_while_a_tool_is_pending() {
     let worker = tokio::spawn(handler::submission_loop(
         Arc::clone(&session),
         rx,
-        Arc::new(model),
+        model,
         tools,
     ));
     let first = submit(
@@ -493,6 +551,12 @@ async fn actor_queues_and_cancels_while_a_tool_is_pending() {
         [(first_id, RoundOutcome::Cancelled), (second_id, RoundOutcome::Completed(reply))]
             if first_id == &first && second_id == &second && reply == "second reply"
     ));
+    prompts.try_recv().unwrap();
+    let next = prompts.try_recv().unwrap();
+    assert!(next.history.ends_with(&[
+        HistoryItem::RoundInterrupted(RoundInterruption::Cancelled),
+        HistoryItem::User("second".to_owned()),
+    ]));
     assert_eq!(
         session.history_snapshot().as_slice(),
         [
@@ -503,6 +567,7 @@ async fn actor_queues_and_cancels_while_a_tool_is_pending() {
                 text: "tool execution ended before a result was saved (cancelled)".to_owned(),
                 is_error: true,
             },
+            HistoryItem::RoundInterrupted(RoundInterruption::Cancelled),
             HistoryItem::User("second".to_owned()),
             HistoryItem::Assistant("second reply".to_owned()),
         ],

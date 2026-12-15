@@ -15,10 +15,11 @@ pub(crate) struct RegularTask<M> {
 
 impl<M: Model + 'static> SessionTask for RegularTask<M> {
     async fn run(self, context: TaskContext) -> Result<Option<TaskOutput>> {
+        let settings = context.session.settings();
         let round = RoundContext {
             id: context.round_id.clone(),
-            max_steps: context.session.settings().max_steps,
-            instructions: context.session.instructions_for_next_dialogue(),
+            max_steps: settings.max_steps,
+            instructions: settings.instructions.clone(),
         };
         run_round(&context, &round, self.model.as_ref(), self.tools.as_ref()).await
     }

@@ -14,13 +14,14 @@ use super::SessionId;
 use crate::{
     HarnessError, Result, SessionSettings, ToolCallOutcome,
     context_manager::{
-        HistoryItem, HistoryUpdate, RestoredHistory, SavedRoundStatus, Summary, SummaryCandidate,
+        HistoryItem, HistoryUpdate, RestoredHistory, RoundInterruption, SavedRoundStatus, Summary,
+        SummaryCandidate,
     },
     model::ToolBatch,
     round::{RoundId, RoundOutcome},
 };
 
-const SCHEMA_VERSION: i64 = 3;
+const SCHEMA_VERSION: i64 = 4;
 const DATABASE_NAME: &str = "sessions.sqlite3";
 
 #[derive(Clone)]
@@ -354,6 +355,9 @@ pub(super) fn initialize_schema(connection: &mut Connection) -> Result<()> {
     if version < 3 {
         tx.execute_batch(include_str!("store/migration_v3.sql"))?;
     }
+    if version < 4 {
+        tx.execute_batch(include_str!("store/migration_v4.sql"))?;
+    }
     tx.commit()?;
     Ok(())
 }
@@ -361,6 +365,23 @@ pub(super) fn initialize_schema(connection: &mut Connection) -> Result<()> {
 impl StoreWriter {
     pub(super) fn id(&self) -> SessionId {
         self.id
+    }
+
+    pub(super) fn save_settings(&mut self, settings: &SessionSettings) -> Result<()> {
+        let updated = self.connection.execute(
+            "UPDATE sessions SET settings = ?1, revision = revision + 1
+             WHERE id = ?2 AND revision = ?3",
+            params![
+                serde_json::to_string(settings)?,
+                self.id.to_string(),
+                self.revision
+            ],
+        )?;
+        if updated != 1 {
+            return Err(HarnessError::SessionWriteConflict);
+        }
+        self.revision += 1;
+        Ok(())
     }
 
     pub(super) fn apply(&mut self, round: &RoundId, change: Change) -> Result<StoredUpdate> {
@@ -473,6 +494,21 @@ impl StoreWriter {
                     append(&tx, &session_id, &round_id, item)?;
                 }
                 visible.extend(history);
+                if status == "cancelled" {
+                    let request: String = tx.query_row(
+                        "SELECT request FROM rounds WHERE session_id = ?1 AND id = ?2",
+                        params![session_id, round_id],
+                        |row| row.get(0),
+                    )?;
+                    if matches!(
+                        serde_json::from_str::<RoundRequest>(&request)?,
+                        RoundRequest::Input(_)
+                    ) {
+                        let marker = HistoryItem::RoundInterrupted(RoundInterruption::Cancelled);
+                        append(&tx, &session_id, &round_id, &marker)?;
+                        visible.push(marker);
+                    }
+                }
                 visible
             }
         };

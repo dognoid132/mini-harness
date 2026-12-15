@@ -171,3 +171,107 @@ fn encodes_one_assistant_message_for_the_whole_tool_batch() {
         assert_eq!(messages[index + 1]["tool_call_id"], id);
     }
 }
+
+#[cfg(unix)]
+#[test]
+fn encodes_discovery_as_a_function_and_sends_the_new_tool_array_on_the_next_request() {
+    use crate::{
+        SessionSettings,
+        tools::{ToolMode, ToolSetup},
+    };
+    use std::collections::BTreeSet;
+
+    let temp = tempfile::tempdir().unwrap();
+    let mut settings = SessionSettings::new(temp.path().to_path_buf());
+    settings.tools.mode = ToolMode::OnDemand;
+    settings.tools.allowed_tools = Some(vec!["apply_patch".to_owned()]);
+    let tools = ToolSetup::builtins(&settings).unwrap();
+    let mut prompt = Prompt {
+        history: Arc::new(vec![HistoryItem::User("Edit one file".to_owned())]),
+        instructions: None,
+        summary: None,
+        max_output_tokens: 512,
+        step: 1,
+        tools: tools.build_router(true, &BTreeSet::new()).definitions(),
+    };
+    let first = request_body("deepseek-flash", &prompt);
+    assert_eq!(first["tools"].as_array().unwrap().len(), 1);
+    assert_eq!(first["tools"][0]["type"], "function");
+    assert_eq!(first["tools"][0]["function"]["name"], "tool_search");
+
+    prompt.step = 2;
+    let content = r#"{"tools":[{"name":"apply_patch","description":"Edit a file"}]}"#;
+    Arc::make_mut(&mut prompt.history).extend([
+        HistoryItem::ToolCallBatch(
+            ToolCall {
+                id: "lookup-1".to_owned(),
+                name: "tool_search".to_owned(),
+                arguments: r#"{"query":"edit a file"}"#.to_owned(),
+                assistant_text: None,
+            }
+            .into(),
+        ),
+        HistoryItem::ToolResult {
+            call_id: "lookup-1".to_owned(),
+            text: content.to_owned(),
+            is_error: false,
+        },
+    ]);
+    prompt.tools = tools
+        .build_router(true, &BTreeSet::from(["apply_patch".to_owned()]))
+        .definitions();
+    let second = request_body("deepseek-flash", &prompt);
+    assert_eq!(second["tools"][0]["function"]["name"], "apply_patch");
+    assert_eq!(
+        second["tools"][0]["function"]["parameters"]["required"],
+        json!(["path", "old_text", "new_text"])
+    );
+    assert_eq!(second["tools"][1]["function"]["name"], "tool_search");
+    assert_eq!(second["messages"][1]["tool_calls"][0]["id"], "lookup-1");
+    assert_eq!(
+        second["messages"][2],
+        json!({"role": "tool", "tool_call_id": "lookup-1", "content": content})
+    );
+}
+
+#[test]
+fn encodes_interruption_as_system_context_after_tool_results() {
+    use super::super::RoundInterruption;
+
+    for (reason, notice) in [
+        (RoundInterruption::Cancelled, "round was cancelled"),
+        (RoundInterruption::Incomplete, "without a saved outcome"),
+    ] {
+        let prompt = Prompt {
+            instructions: Some("Session instructions".to_owned()),
+            summary: None,
+            max_output_tokens: 512,
+            step: 1,
+            tools: Vec::new(),
+            history: Arc::new(vec![
+                HistoryItem::User("First question".to_owned()),
+                HistoryItem::ToolCall(ToolCall {
+                    id: "call-1".to_owned(),
+                    name: "echo".to_owned(),
+                    arguments: "{}".to_owned(),
+                    assistant_text: None,
+                }),
+                HistoryItem::ToolResult {
+                    call_id: "call-1".to_owned(),
+                    text: "result".to_owned(),
+                    is_error: false,
+                },
+                HistoryItem::RoundInterrupted(reason),
+                HistoryItem::User("Follow-up".to_owned()),
+            ]),
+        };
+        let body = request_body("deepseek-flash", &prompt);
+        let messages = body["messages"].as_array().unwrap();
+        assert_eq!(messages[0]["content"], "Session instructions");
+        assert_eq!(messages[2]["tool_calls"][0]["id"], "call-1");
+        assert_eq!(messages[3]["tool_call_id"], "call-1");
+        assert_eq!(messages[4]["role"], "system");
+        assert!(messages[4]["content"].as_str().unwrap().contains(notice));
+        assert_eq!(messages[5]["role"], "user");
+    }
+}

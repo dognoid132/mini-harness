@@ -89,6 +89,7 @@ impl SessionSettings {
             model: ModelSettings::default(),
             tools: ToolSettings {
                 supports_tool_calls: true,
+                mode: Default::default(),
                 allowed_tools: None,
             },
             max_steps: 8,

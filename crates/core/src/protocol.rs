@@ -1,4 +1,5 @@
 use crate::round::{RoundId, RoundOutcome};
+use crate::tools::ToolMode;
 
 pub enum ClientOp {
     RoundInput { prompt: String },
@@ -7,6 +8,7 @@ pub enum ClientOp {
 
 pub enum Op {
     Compact,
+    SetToolMode { mode: ToolMode },
     Cancel { round_id: RoundId },
     Shutdown,
 }

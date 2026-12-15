@@ -11,7 +11,10 @@ use tokio::sync::{Notify, mpsc};
 use crate::{
     ConversationTurn, Event, HarnessError, Op, Result, RoundId, RoundOutcome, SessionHandle,
     SessionId, SessionSettings, SessionStore,
-    model::{HistoryItem, Model, ModelResponse, Prompt, ScriptedModel, ToolCall, ToolDefinition},
+    model::{
+        HistoryItem, Model, ModelResponse, Prompt, RoundInterruption, ScriptedModel, ToolCall,
+        ToolDefinition,
+    },
     tools::{EchoTool, Tool, ToolFuture, ToolRegistry, ToolSetup},
 };
 
@@ -332,7 +335,7 @@ async fn resume_after_process_exit_keeps_only_committed_context() {
     let first_prompt = observed.try_recv().unwrap();
     assert_eq!(
         first_prompt.instructions.as_deref(),
-        Some("Follow the saved session instructions.\n\n上一轮已取消。")
+        Some(SAVED_INSTRUCTIONS)
     );
     assert_eq!(
         first_prompt.history.as_slice(),
@@ -348,6 +351,7 @@ async fn resume_after_process_exit_keeps_only_committed_context() {
                 text: "persisted result".to_owned(),
                 is_error: false
             },
+            HistoryItem::RoundInterrupted(RoundInterruption::Incomplete),
             HistoryItem::User("continue".to_owned()),
         ]
     );
@@ -356,9 +360,21 @@ async fn resume_after_process_exit_keeps_only_committed_context() {
 
     let later = submit(&resumed, "continue again").await;
     assert_eq!(finished(&mut resumed, &later).await, "continued again");
+    let later_prompt = observed.try_recv().unwrap();
     assert_eq!(
-        observed.try_recv().unwrap().instructions.as_deref(),
+        later_prompt.instructions.as_deref(),
         Some(SAVED_INSTRUCTIONS)
+    );
+    assert_eq!(
+        later_prompt
+            .history
+            .iter()
+            .filter(|item| matches!(
+                item,
+                HistoryItem::RoundInterrupted(RoundInterruption::Incomplete)
+            ))
+            .count(),
+        1,
     );
     resumed.join_with_events(|_| {}).await.unwrap();
 

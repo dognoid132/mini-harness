@@ -1,5 +1,7 @@
-use std::fs;
+mod patch_crash;
+
 use std::os::unix::fs::symlink;
+use std::{collections::BTreeSet, fs};
 
 use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
@@ -8,7 +10,7 @@ use super::{APPLY_PATCH, EXEC_COMMAND, ToolOutput, ToolScope, ToolSetup};
 use crate::{SessionSettings, model::ToolCall};
 
 async fn invoke(setup: &ToolSetup, name: &str, arguments: Value) -> ToolOutput {
-    let router = setup.build_router(true);
+    let router = setup.build_router(true, &BTreeSet::new());
     let tool = router.handler(name).unwrap();
     let scope = ToolScope::default();
     let context = scope.start(CancellationToken::new());
@@ -27,7 +29,7 @@ async fn invoke(setup: &ToolSetup, name: &str, arguments: Value) -> ToolOutput {
         .clean_up(std::time::Duration::from_secs(5))
         .await
         .unwrap();
-    output.unwrap()
+    output.unwrap().output
 }
 
 fn configured(workspace: &std::path::Path, names: &[&str]) -> SessionSettings {
@@ -49,8 +51,18 @@ async fn workspace_tools_are_opt_in_and_patch_checks_the_target_and_expected_con
     symlink(folder.path(), workspace.join("link_dir")).unwrap();
 
     let default = ToolSetup::builtins(&SessionSettings::new(workspace.clone())).unwrap();
-    assert!(default.build_router(true).handler(EXEC_COMMAND).is_none());
-    assert!(default.build_router(true).handler(APPLY_PATCH).is_none());
+    assert!(
+        default
+            .build_router(true, &BTreeSet::new())
+            .handler(EXEC_COMMAND)
+            .is_none()
+    );
+    assert!(
+        default
+            .build_router(true, &BTreeSet::new())
+            .handler(APPLY_PATCH)
+            .is_none()
+    );
     let patch = ToolSetup::builtins(&configured(&workspace, &[APPLY_PATCH])).unwrap();
     for (file, text) in [
         ("../outside.txt", "external"),
@@ -74,7 +86,7 @@ async fn workspace_tools_are_opt_in_and_patch_checks_the_target_and_expected_con
     let cancelled = CancellationToken::new();
     cancelled.cancel();
     let context = scope.start(cancelled);
-    let router = patch.build_router(true);
+    let router = patch.build_router(true, &BTreeSet::new());
     let tool = router.handler(APPLY_PATCH).unwrap();
     let call = ToolCall {
         id: "cancel-patch".to_owned(),
@@ -83,7 +95,7 @@ async fn workspace_tools_are_opt_in_and_patch_checks_the_target_and_expected_con
             .to_string(),
         assistant_text: None,
     };
-    assert!(tool.execute(&call, &context).await.is_error);
+    assert!(tool.execute(&call, &context).await.output.is_error);
     scope
         .clean_up(std::time::Duration::from_secs(5))
         .await
@@ -412,20 +424,58 @@ async fn resume_does_not_replay_a_patch_when_its_result_could_not_be_saved() {
 #[ignore = "uses the live DeepSeek API and requires permission to launch Seatbelt"]
 #[tokio::test]
 async fn b9_live_deepseek_workspace() {
+    live_workspace(super::ToolMode::Direct).await;
+}
+
+#[cfg(target_os = "macos")]
+#[ignore = "uses the live DeepSeek API and requires permission to launch Seatbelt"]
+#[tokio::test]
+async fn b10_live_deepseek_workspace() {
+    live_workspace(super::ToolMode::OnDemand).await;
+}
+
+#[cfg(target_os = "macos")]
+async fn live_workspace(mode: super::ToolMode) {
+    use super::{ToolMode, tool_search};
     use crate::{
-        Event, RoundOutcome, SessionHandle, SessionStore, ToolCallOutcome, model::DeepSeekModel,
+        Event, Result, RoundOutcome, SessionHandle, SessionStore, ToolCallOutcome,
+        model::{DeepSeekModel, Model, ModelResponse, Prompt},
     };
     use std::{sync::Arc, time::Duration};
+    use tokio::sync::mpsc;
 
+    struct ObservedDeepSeek {
+        model: DeepSeekModel,
+        requests: mpsc::UnboundedSender<(usize, Vec<String>)>,
+    }
+
+    impl Model for ObservedDeepSeek {
+        fn context_window_tokens(&self) -> Option<usize> {
+            self.model.context_window_tokens()
+        }
+
+        fn estimate_input_tokens(&self, prompt: &Prompt) -> Result<usize> {
+            self.model.estimate_input_tokens(prompt)
+        }
+
+        async fn generate(&self, prompt: Prompt) -> Result<ModelResponse> {
+            let declarations = prompt.tools.iter().map(|tool| tool.name.clone()).collect();
+            self.requests.send((prompt.step, declarations)).unwrap();
+            self.model.generate(prompt).await
+        }
+    }
+
+    const OLD: &str = "pub const REPORT_TIMEOUT_SECS: u32 = 17;";
+    const NEW: &str = "pub const REPORT_TIMEOUT_SECS: u32 = 23;";
     let credential = std::env::var("DEEPSEEK_API_KEY")
         .ok()
         .filter(|value| !value.trim().is_empty())
-        .expect("set DEEPSEEK_API_KEY to run the live B9 fixture");
+        .expect("set DEEPSEEK_API_KEY to run the live workspace fixture");
     let temp = tempfile::tempdir().unwrap();
     let workspace = temp.path().join("fixture");
     fs::create_dir_all(workspace.join("src")).unwrap();
     let report = workspace.join("src/report.rs");
-    fs::write(&report, "pub const REPORT_TIMEOUT_SECS: u32 = 17;\n").unwrap();
+    fs::write(&report, format!("{OLD}\n")).unwrap();
     fs::write(
         workspace.join("src/unrelated.rs"),
         "pub const UNUSED: u32 = 17;\n",
@@ -433,18 +483,27 @@ async fn b9_live_deepseek_workspace() {
     .unwrap();
     let store = SessionStore::new(temp.path().join("sessions"));
     let mut settings = configured(&workspace, &[EXEC_COMMAND, APPLY_PATCH]);
+    settings.tools.mode = mode;
     settings.context.reply_tokens = 1024;
+    let (requests, mut observed) = mpsc::unbounded_channel();
     let mut handle = SessionHandle::new(store, settings, |settings| {
-        DeepSeekModel::with_settings(Some(credential), &settings.model).map(Arc::new)
+        let model = DeepSeekModel::with_settings(Some(credential), &settings.model)?;
+        Ok(Arc::new(ObservedDeepSeek { model, requests }))
     })
     .await
     .unwrap();
-    handle.submit_round(
-        "Find the REPORT_TIMEOUT_SECS constant with exec_command and read its file. Use apply_patch to change only that constant to 23. Re-read the file with exec_command and report the verified value.".to_owned()
-    ).await.unwrap();
+    let search_instruction = match mode {
+        ToolMode::Direct => "Use apply_patch for the edit.",
+        ToolMode::OnDemand => {
+            "After reading the source, use tool_search with an English query for the file edit capability. Wait for the discovered tool to be declared before calling it to edit."
+        }
+    };
+    handle.submit_round(format!(
+        "Find and read REPORT_TIMEOUT_SECS using exec_command in this fixture. {search_instruction} Change only that constant from 17 to 23. Re-read the edited file with exec_command and report the verified value."
+    )).await.unwrap();
+
     let mut pending = std::collections::HashMap::new();
     let mut succeeded = Vec::new();
-    let mut diff = None;
     tokio::time::timeout(Duration::from_secs(180), async {
         loop {
             match handle
@@ -463,17 +522,20 @@ async fn b9_live_deepseek_workspace() {
                 Event::ToolFinished {
                     step,
                     call_id,
-                    outcome: ToolCallOutcome::Succeeded,
+                    outcome,
                     text,
                     ..
                 } => {
-                    let name = pending
-                        .remove(&(step, call_id))
-                        .expect("tool result without matching call");
-                    if name == APPLY_PATCH {
-                        diff = Some(text);
+                    let name = pending.remove(&(step, call_id));
+                    if outcome == ToolCallOutcome::Succeeded {
+                        succeeded.push((
+                            step,
+                            name.expect("tool result without matching call"),
+                            text,
+                        ));
+                    } else {
+                        eprintln!("step {step}: {name:?} {outcome:?}: {text}");
                     }
-                    succeeded.push(name);
                 }
                 Event::Finished {
                     outcome: RoundOutcome::Completed(reply),
@@ -497,26 +559,69 @@ async fn b9_live_deepseek_workspace() {
     .await
     .expect("live round exceeded its deadline");
     handle.join_with_events(|_| {}).await.unwrap();
-    let patch = succeeded
+    assert!(pending.is_empty());
+    let mut declarations = std::collections::BTreeMap::new();
+    while let Ok((step, names)) = observed.try_recv() {
+        declarations.insert(step, names);
+    }
+    let patches: Vec<_> = succeeded
         .iter()
-        .position(|name| name == APPLY_PATCH)
-        .expect("model did not patch");
-    assert!(succeeded[..patch].iter().any(|name| name == EXEC_COMMAND));
+        .enumerate()
+        .filter(|(_, (_, name, _))| name == APPLY_PATCH)
+        .collect();
+    assert_eq!(patches.len(), 1, "{mode:?}: expected one successful patch");
+    let (patch_index, (patch_step, _, diff)) = patches[0];
+    let contains = |step: usize, name: &str| declarations[&step].iter().any(|entry| entry == name);
+    let exec_read = |(_, name, text): &(usize, String, String), line| {
+        name == EXEC_COMMAND
+            && serde_json::from_str::<Value>(text).unwrap()["stdout"]
+                .as_str()
+                .unwrap()
+                .contains(line)
+    };
     assert!(
-        succeeded[patch + 1..]
+        succeeded[..patch_index]
             .iter()
-            .any(|name| name == EXEC_COMMAND)
+            .any(|result| exec_read(result, OLD))
     );
     assert!(
-        diff.unwrap()
-            .contains("+pub const REPORT_TIMEOUT_SECS: u32 = 23;")
+        succeeded[patch_index + 1..]
+            .iter()
+            .any(|result| exec_read(result, NEW))
     );
-    assert_eq!(
-        fs::read_to_string(report).unwrap(),
-        "pub const REPORT_TIMEOUT_SECS: u32 = 23;\n"
-    );
+    assert!(contains(1, EXEC_COMMAND));
+    assert!(contains(*patch_step, APPLY_PATCH));
+    match mode {
+        ToolMode::Direct => {
+            assert!(contains(1, APPLY_PATCH));
+            assert!(
+                !declarations
+                    .values()
+                    .flatten()
+                    .any(|name| name == tool_search::NAME)
+            );
+        }
+        ToolMode::OnDemand => {
+            let (search_step, _, result) = succeeded
+                .iter()
+                .find(|(_, name, _)| name == tool_search::NAME)
+                .expect("model did not search");
+            assert!(contains(1, tool_search::NAME));
+            assert!(result.contains(APPLY_PATCH));
+            assert!(*search_step < *patch_step);
+            assert!((1..=*search_step).all(|step| !contains(step, APPLY_PATCH)));
+            assert!(contains(*search_step + 1, APPLY_PATCH));
+        }
+    }
+    assert!(diff.contains(&format!("+{NEW}")));
+    assert_eq!(fs::read_to_string(report).unwrap(), format!("{NEW}\n"));
     assert_eq!(
         fs::read_to_string(workspace.join("src/unrelated.rs")).unwrap(),
         "pub const UNUSED: u32 = 17;\n"
     );
+    let calls: Vec<_> = succeeded
+        .iter()
+        .map(|(step, name, _)| (*step, name))
+        .collect();
+    println!("{mode:?}: {calls:?}; verified 17 -> 23");
 }

@@ -45,6 +45,6 @@ fn invalid_parameter_schemas_are_rejected_before_binding() {
             registry.register(InvalidSchema(schema)),
             Err(HarnessError::InvalidToolSchema { name, .. }) if name == "echo"
         ));
-        assert!(registry.handler("echo").is_none());
+        assert!(!registry.entries.contains_key("echo"));
     }
 }

@@ -2,7 +2,7 @@ use anyhow::Context;
 use clap::{Parser, Subcommand};
 use harness_core::{
     Event, HarnessError, Op, RoundId, RoundOutcome, SessionHandle, SessionId, SessionSettings,
-    SessionStore, model::DeepSeekModel,
+    SessionStore, model::DeepSeekModel, tools::ToolMode,
 };
 use std::{env, future::Future, path::PathBuf, sync::Arc};
 use tokio::io::{AsyncBufReadExt, BufReader};
@@ -21,6 +21,10 @@ struct Cli {
     /// Allow this built-in tool in new sessions. Repeat to allow more tools.
     #[arg(long, value_name = "NAME")]
     allow_tool: Vec<String>,
+
+    /// Tool declaration mode for new sessions (direct or on-demand).
+    #[arg(long, default_value = "direct")]
+    tool_mode: ToolMode,
 }
 
 #[derive(Parser)]
@@ -33,10 +37,23 @@ struct LineCommand {
 #[derive(Subcommand)]
 enum Command {
     Compact,
-    Cancel { round_id: RoundId },
-    Resume { session_id: Option<SessionId> },
-    Delete { session_id: SessionId },
+    #[command(subcommand)]
+    Settings(Setting),
+    Cancel {
+        round_id: RoundId,
+    },
+    Resume {
+        session_id: Option<SessionId>,
+    },
+    Delete {
+        session_id: SessionId,
+    },
     Quit,
+}
+
+#[derive(Subcommand)]
+enum Setting {
+    ToolMode { mode: ToolMode },
 }
 
 #[tokio::main(flavor = "current_thread")]
@@ -44,6 +61,7 @@ async fn main() -> anyhow::Result<()> {
     let cli = Cli::parse();
     let mut settings =
         SessionSettings::new(env::current_dir().context("reading the workspace path")?);
+    settings.tools.mode = cli.tool_mode;
     if cli.no_tools || !cli.allow_tool.is_empty() {
         settings.tools.allowed_tools = Some(cli.allow_tool);
     }
@@ -104,7 +122,9 @@ async fn run_repl(
     store: &SessionStore,
     settings: &SessionSettings,
 ) -> anyhow::Result<()> {
-    eprintln!("Type a question, /compact, /cancel ID, /resume [ID], /delete ID or /quit.");
+    eprintln!(
+        "Type a question, /compact, /cancel ID, /resume [ID], /delete ID, /settings tool-mode <direct|on-demand> or /quit."
+    );
     let mut lines = BufReader::new(tokio::io::stdin()).lines();
 
     loop {
@@ -133,6 +153,18 @@ async fn run_repl(
                 };
                 match command {
                     Command::Quit => return Ok(()),
+                    Command::Settings(Setting::ToolMode { mode }) => {
+                        let Some(handle) = slot.as_mut() else {
+                            eprintln!("No active session; ask a question or use /resume first");
+                            continue;
+                        };
+                        let request = handle.submit_op(Op::SetToolMode { mode });
+                        match while_reading_events(handle, request).await {
+                            Ok(_) => eprintln!("Session tool mode: {mode}"),
+                            Err(error @ HarnessError::SessionBusy) => eprintln!("{error}"),
+                            Err(error) => return Err(error).context("saving the session tool mode"),
+                        }
+                    }
                     Command::Compact => submit_op(current_or_new(slot, store, settings).await?, Op::Compact).await?,
                     Command::Cancel { round_id } => match slot.as_mut() {
                         Some(session_handle) => submit_op(session_handle, Op::Cancel { round_id }).await?,

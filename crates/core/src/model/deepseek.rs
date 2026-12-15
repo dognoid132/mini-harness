@@ -145,6 +145,20 @@ fn encode_message(item: &HistoryItem) -> Value {
     match item {
         HistoryItem::User(text) => json!({ "role": "user", "content": text }),
         HistoryItem::Assistant(text) => json!({ "role": "assistant", "content": text }),
+        HistoryItem::RoundInterrupted(reason) => {
+            let notice = match reason {
+                super::RoundInterruption::Cancelled => "The preceding round was cancelled.",
+                super::RoundInterruption::Incomplete => {
+                    "The preceding round stopped without a saved outcome."
+                }
+            };
+            json!({
+                "role": "system",
+                "content": format!(
+                    "<round_interrupted>{notice} Side effects may already exist. Verify their current state before retrying an action.</round_interrupted>"
+                ),
+            })
+        }
         HistoryItem::ToolCall(call) => json!({
             "role": "assistant",
             "content": call.assistant_text,

@@ -211,11 +211,13 @@ async fn failed_final_write_rolls_back_and_stops_the_queue() {
         .unwrap();
     assert_eq!(history_count, 1);
     let stored = store.load(session_id).await.unwrap();
-    assert!(stored.history.previous_round_cancelled);
     assert!(stored.history.transcript.is_empty());
     assert_eq!(
         stored.history.items,
-        [HistoryItem::User("first".to_owned())]
+        [
+            HistoryItem::User("first".to_owned()),
+            HistoryItem::RoundInterrupted(RoundInterruption::Incomplete)
+        ]
     );
     drop(stored);
     let resumed = SessionHandle::get(store, session_id, |_| {
@@ -322,4 +324,125 @@ async fn v1_database_keeps_its_original_dialogue_and_gains_context_defaults() {
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .unwrap();
     assert_eq!(version, SCHEMA_VERSION);
+}
+
+#[tokio::test]
+async fn cancelled_status_and_interruption_marker_commit_atomically() {
+    let (directory, store, settings) = fixture();
+    let StoredSession { mut writer, .. } = store.create(settings).await.unwrap();
+    let session = writer.id();
+    let round = RoundId::new();
+    let request = RoundRequest::Input("cancel this round".to_owned());
+    writer
+        .apply(&round, Change::Queue(request.clone()))
+        .unwrap();
+    writer.apply(&round, Change::Start(request)).unwrap();
+
+    let database = Connection::open(directory.path().join(DATABASE_NAME)).unwrap();
+    database
+        .execute_batch(
+            "CREATE TRIGGER fail_marker BEFORE INSERT ON history
+         WHEN json_type(NEW.payload, '$.round_interrupted') IS NOT NULL
+         BEGIN SELECT RAISE(ABORT, 'interruption marker did not commit'); END;",
+        )
+        .unwrap();
+    let finish = || Change::Finish {
+        status: FinalStatus::Cancelled,
+        history: Vec::new(),
+        input_rejected: false,
+        summary: None,
+    };
+    assert!(matches!(
+        writer.apply(&round, finish()),
+        Err(HarnessError::SessionStorage(_))
+    ));
+    let status = || {
+        database
+            .query_row(
+                "SELECT status FROM rounds WHERE id = ?1",
+                [round.to_string()],
+                |row| row.get::<_, String>(0),
+            )
+            .unwrap()
+    };
+    assert_eq!(status(), "running");
+    let markers = || {
+        database.query_row(
+        "SELECT COUNT(*) FROM history WHERE round_id = ?1 AND json_type(payload, '$.round_interrupted') IS NOT NULL",
+        [round.to_string()], |row| row.get::<_, i64>(0)
+    ).unwrap()
+    };
+    assert_eq!(markers(), 0);
+
+    database.execute_batch("DROP TRIGGER fail_marker;").unwrap();
+    let update = writer.apply(&round, finish()).unwrap();
+    let marker = HistoryItem::RoundInterrupted(RoundInterruption::Cancelled);
+    assert_eq!(
+        update.history.items.as_slice(),
+        std::slice::from_ref(&marker)
+    );
+    assert_eq!(status(), "cancelled");
+    assert_eq!(markers(), 1);
+    drop(writer);
+
+    for _ in 0..2 {
+        let stored = store.load(session).await.unwrap();
+        assert_eq!(
+            stored.history.items,
+            [
+                HistoryItem::User("cancel this round".to_owned()),
+                marker.clone()
+            ]
+        );
+        assert!(stored.history.transcript.is_empty());
+    }
+    assert_eq!(markers(), 1);
+}
+
+#[tokio::test]
+async fn upgrading_v3_backfills_only_cancelled_dialogue_markers() {
+    let (directory, store, settings) = fixture();
+    let db = Connection::open(directory.path().join(DATABASE_NAME)).unwrap();
+    db.execute_batch(include_str!("schema.sql")).unwrap();
+    db.execute_batch(include_str!("migration_v2.sql")).unwrap();
+    db.execute_batch(include_str!("migration_v3.sql")).unwrap();
+    let session = SessionId::new();
+    let stored = create_session(db, session, settings).unwrap();
+    let mut writer = stored.writer;
+    let input = RoundId::new();
+    let compact = RoundId::new();
+    for (round, request) in [
+        (
+            &input,
+            RoundRequest::Input("old cancelled question".to_owned()),
+        ),
+        (&compact, RoundRequest::Compact),
+    ] {
+        writer.apply(round, Change::Queue(request.clone())).unwrap();
+        writer.apply(round, Change::Start(request)).unwrap();
+        writer
+            .connection
+            .execute(
+                "UPDATE rounds SET status = 'cancelled' WHERE id = ?1",
+                [round.to_string()],
+            )
+            .unwrap();
+    }
+    drop(writer);
+    for _ in 0..2 {
+        let restored = store.load(session).await.unwrap();
+        assert_eq!(
+            restored.history.items,
+            [
+                HistoryItem::User("old cancelled question".to_owned()),
+                HistoryItem::RoundInterrupted(RoundInterruption::Cancelled),
+            ]
+        );
+        assert!(restored.history.transcript.is_empty());
+        let count: i64 = restored.writer.connection.query_row(
+            "SELECT COUNT(*) FROM history WHERE json_type(payload, '$.round_interrupted') IS NOT NULL",
+            [], |row| row.get(0)
+        ).unwrap();
+        assert_eq!(count, 1);
+    }
 }

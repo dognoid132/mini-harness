@@ -327,7 +327,14 @@ async fn cancelling_or_timing_out_compact_preserves_the_current_summary() {
     ));
     prompts.try_recv().unwrap();
     prompts.try_recv().unwrap();
-    assert_eq!(prompts.try_recv().unwrap().summary, Some(before.1));
+    let follow_up = prompts.try_recv().unwrap();
+    assert_eq!(follow_up.summary, Some(before.1));
+    assert!(
+        !follow_up
+            .history
+            .iter()
+            .any(|item| matches!(item, HistoryItem::RoundInterrupted(_)))
+    );
     handle.join_with_events(|_| {}).await.unwrap();
 }
 
