@@ -1,4 +1,5 @@
 # mini-harness
+Under development！
 
 ## Run with DeepSeek
 
