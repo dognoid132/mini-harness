@@ -1,3 +1,5 @@
+mod config;
+
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use reqwest::Client;
@@ -8,6 +10,7 @@ use super::{
     HistoryItem, Model, ModelResponse, Prompt, ToolBatch, ToolCall, estimate_encoded_input,
 };
 use crate::{HarnessError, ModelSettings, Result};
+use config::DeepSeekModelId;
 
 const ENDPOINT: &str = "https://api.deepseek.com/chat/completions";
 
@@ -15,7 +18,7 @@ pub struct DeepSeekModel {
     client: Client,
     api_key: Option<String>,
     endpoint: String,
-    model_name: String,
+    model: DeepSeekModelId,
     estimate_adjustment: AtomicUsize,
 }
 
@@ -25,6 +28,8 @@ impl DeepSeekModel {
     }
 
     pub fn with_settings(api_key: Option<String>, settings: &ModelSettings) -> Result<Self> {
+        settings.validate()?;
+        let model = DeepSeekModelId::parse(&settings.name)?;
         let client = Client::builder()
             .timeout(settings.request_timeout)
             .redirect(reqwest::redirect::Policy::none())
@@ -35,22 +40,23 @@ impl DeepSeekModel {
             client,
             api_key: api_key.filter(|key| !key.trim().is_empty()),
             endpoint: ENDPOINT.to_owned(),
-            model_name: settings.name.clone(),
+            model,
             estimate_adjustment: AtomicUsize::new(0),
         })
     }
 }
 
 impl Model for DeepSeekModel {
+    fn supports_tool_calls(&self) -> bool {
+        self.model.supports_tool_calls()
+    }
+
     fn context_window_tokens(&self) -> Option<usize> {
-        match self.model_name.as_str() {
-            "deepseek-flash" | "deepseek-v4-pro" => Some(1_000_000),
-            _ => None,
-        }
+        Some(self.model.context_window_tokens())
     }
 
     fn estimate_input_tokens(&self, prompt: &Prompt) -> Result<usize> {
-        let body = request_body(&self.model_name, prompt);
+        let body = request_body(self.model, prompt);
         Ok(
             estimate_encoded_input(&body, body["messages"].as_array().map_or(0, Vec::len))?
                 .saturating_add(self.estimate_adjustment.load(Ordering::Relaxed)),
@@ -62,7 +68,7 @@ impl Model for DeepSeekModel {
             .api_key
             .as_deref()
             .ok_or(HarnessError::MissingDeepSeekApiKey)?;
-        let body = request_body(&self.model_name, &prompt);
+        let body = request_body(self.model, &prompt);
         let response = self
             .client
             .post(&self.endpoint)
@@ -98,7 +104,7 @@ fn map_request_error(error: reqwest::Error) -> HarnessError {
     }
 }
 
-fn request_body(model_name: &str, prompt: &Prompt) -> Value {
+fn request_body(model: DeepSeekModelId, prompt: &Prompt) -> Value {
     let instructions = prompt
         .instructions
         .as_ref()
@@ -115,7 +121,7 @@ fn request_body(model_name: &str, prompt: &Prompt) -> Value {
         .chain(prompt.history.iter().map(encode_message))
         .collect();
     let mut body = json!({
-        "model": model_name,
+        "model": model.as_str(),
         "messages": messages,
         "stream": false,
         "max_tokens": prompt.max_output_tokens,

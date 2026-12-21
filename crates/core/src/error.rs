@@ -34,6 +34,12 @@ pub enum HarnessError {
     #[error("conversation changed before the summary could be saved")]
     StaleSummary,
 
+    #[error("unsupported model {name:?} for provider '{provider}'")]
+    UnsupportedModel {
+        provider: &'static str,
+        name: String,
+    },
+
     #[error("set DEEPSEEK_API_KEY to use the DeepSeek model")]
     MissingDeepSeekApiKey,
 
@@ -75,7 +81,7 @@ pub enum HarnessError {
     ToolCleanup(String),
 
     #[error("session storage failed: {0}")]
-    SessionStorage(#[from] rusqlite::Error),
+    SessionStorage(#[source] Box<dyn std::error::Error + Send + Sync>),
 
     #[error("invalid session data: {0}")]
     SessionData(#[from] serde_json::Error),

@@ -12,11 +12,14 @@ use crate::{
     ConversationTurn, Event, HarnessError, Op, Result, RoundId, RoundOutcome, SessionHandle,
     SessionId, SessionSettings, SessionStore,
     model::{
-        HistoryItem, Model, ModelResponse, Prompt, RoundInterruption, ScriptedModel, ToolCall,
-        ToolDefinition,
+        DeepSeekModel, HistoryItem, Model, ModelResponse, Prompt, RoundInterruption, ScriptedModel,
+        ToolCall, ToolDefinition,
     },
     tools::{EchoTool, Tool, ToolFuture, ToolRegistry, ToolSetup},
 };
+
+#[path = "recovery_tests.rs"]
+mod recovery_tests;
 
 const CRASH_DIRECTORY: &str = "MINI_HARNESS_B5_CRASH_TEST_DIR";
 const SAVED_INSTRUCTIONS: &str = "Follow the saved session instructions.";
@@ -480,6 +483,51 @@ async fn session_opens_and_resumes_with_its_configured_builtins() {
             );
             session.join_with_events(|_| {}).await.unwrap();
         }
+    }
+}
+
+#[tokio::test]
+async fn incompatible_model_never_creates_a_session_or_keeps_the_resume_lock() {
+    let directory = tempfile::tempdir().unwrap();
+    let deepseek = |settings: &SessionSettings| {
+        DeepSeekModel::with_settings(None, &settings.model).map(Arc::new)
+    };
+    for store in [
+        SessionStore::new(directory.path().join("sessions")),
+        SessionStore::in_memory(),
+    ] {
+        let mut config = settings(directory.path());
+        config.model.name = "retired-model".into();
+        assert!(matches!(
+            SessionHandle::new(store.clone(), config.clone(), deepseek).await,
+            Err(HarnessError::UnsupportedModel { .. })
+        ));
+        assert_eq!(store.latest(None).await.unwrap(), None);
+
+        // An older adapter could persist a name the current adapter cannot resolve.
+        let id = store.create(config.clone()).await.unwrap().writer.id();
+        for _ in 0..2 {
+            assert!(matches!(
+                SessionHandle::get(store.clone(), id, deepseek).await,
+                Err(HarnessError::UnsupportedModel { provider: "deepseek", name }) if name == config.model.name
+            ));
+        }
+        assert_eq!(store.load(id).await.unwrap().settings, config);
+
+        config.model.name = "deepseek-v4-pro".into();
+        config.model.request_timeout = Duration::from_secs(17);
+        let valid = SessionHandle::new(store.clone(), config.clone(), deepseek)
+            .await
+            .unwrap();
+        let valid_id = valid.session_id();
+        valid.join().await.unwrap();
+        let resumed = SessionHandle::get(store, valid_id, |saved| {
+            assert_eq!(saved.model, config.model);
+            deepseek(saved)
+        })
+        .await
+        .unwrap();
+        resumed.join().await.unwrap();
     }
 }
 

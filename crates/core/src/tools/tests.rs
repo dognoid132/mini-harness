@@ -1,5 +1,25 @@
 use super::*;
 
+#[path = "extension_tests.rs"]
+mod extension_tests;
+
+impl ToolSetup {
+    // Keep the production definitions, exposure and search index for recovery tests.
+    pub(crate) fn with_test_handler(
+        settings: &SessionSettings,
+        handler: impl Tool + 'static,
+    ) -> Result<Self> {
+        let mut registry = ToolRegistry::builtins(settings)?;
+        let name = handler.definition().name;
+        registry
+            .entries
+            .get_mut(&name)
+            .expect("enabled built-in")
+            .handler = RegisteredHandler::Tool(Box::new(handler));
+        Ok(Self::new(registry, settings.tools.clone()))
+    }
+}
+
 #[test]
 fn duplicate_tool_names_are_rejected_at_registration() {
     let mut registry = ToolRegistry::default();

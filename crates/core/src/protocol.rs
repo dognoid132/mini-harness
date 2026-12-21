@@ -24,6 +24,9 @@ pub enum ToolCallOutcome {
 }
 
 pub enum Event {
+    SessionStopped {
+        reason: SessionFailure,
+    },
     Queued(RoundId),
     Started(RoundId),
     ToolStarted {
@@ -44,4 +47,12 @@ pub enum Event {
         outcome: RoundOutcome,
     },
     CancelRejected(RoundId),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum SessionFailure {
+    #[error("session storage is unavailable")]
+    Storage,
+    #[error("tool cleanup failed")]
+    Cleanup,
 }

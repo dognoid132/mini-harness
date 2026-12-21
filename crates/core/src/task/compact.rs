@@ -3,7 +3,7 @@ use std::{collections::BTreeSet, sync::Arc};
 use super::{SessionTask, TaskContext, TaskOutput};
 use crate::{
     HarnessError, Result,
-    model::{Model, ModelResponse},
+    model::{Model, ModelResponse, request_model},
     tools::ToolSetup,
 };
 
@@ -24,10 +24,15 @@ impl<M: Model + 'static> SessionTask for CompactTask<M> {
             }));
         };
         let (prompt, through_round, has_more) = plan.into_request();
-        let response = tokio::select! {
-            biased;
-            _ = context.cancellation.cancelled() => return Ok(None),
-            result = self.model.generate(prompt) => result?,
+        let Some(response) = request_model(
+            self.model.as_ref(),
+            prompt,
+            settings.model.request_timeout,
+            &context.cancellation,
+        )
+        .await?
+        else {
+            return Ok(None);
         };
         let ModelResponse::FinalText(text) = response else {
             return Err(HarnessError::InvalidSummary(
