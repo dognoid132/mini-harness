@@ -16,7 +16,7 @@ use crate::{
     ConversationTurn, HarnessError, Result, SessionSettings, ToolCallOutcome,
     context_manager::{ContextManager, ContextSnapshot, HistoryItem, SummaryCandidate},
     model::{Model, ToolBatch},
-    protocol::{ClientOp, Event},
+    protocol::{ClientOp, Event, SessionFailure},
     round::{Phase, RoundId, RoundOutcome, RunningRound},
     tools::ToolSetup,
 };
@@ -234,10 +234,14 @@ impl Session {
             .is_some()
     }
 
-    fn must_stop(&self) -> bool {
-        self.storage_failed.load(Ordering::Acquire)
-            || self.cleanup_failed.load(Ordering::Acquire)
-            || self.writes.is_closed()
+    pub(crate) fn failure(&self) -> Option<SessionFailure> {
+        if self.storage_failed.load(Ordering::Acquire) || self.writes.is_closed() {
+            Some(SessionFailure::Storage)
+        } else if self.cleanup_failed.load(Ordering::Acquire) {
+            Some(SessionFailure::Cleanup)
+        } else {
+            None
+        }
     }
 
     pub(crate) fn block_after_cleanup_failure(&self) {
@@ -352,7 +356,7 @@ impl Session {
         }
     }
 
-    fn cancel_active_after_storage_failure(&self) {
+    fn cancel_active_after_failure(&self) {
         let id = self
             .active_round
             .lock()

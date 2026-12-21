@@ -56,6 +56,73 @@ impl Model for ObservedModel {
 }
 
 #[tokio::test]
+async fn model_timeout_fails_only_the_active_round_and_releases_the_queue() {
+    use crate::{SessionHandle, SessionSettings, SessionStore};
+
+    #[derive(Default)]
+    struct TimeoutModel {
+        started: Notify,
+        release: Notify,
+    }
+    impl Model for TimeoutModel {
+        async fn generate(&self, prompt: Prompt) -> Result<ModelResponse> {
+            if matches!(prompt.history.last(), Some(HistoryItem::User(text)) if text == "first") {
+                self.started.notify_one();
+                self.release.notified().await;
+                return Err(HarnessError::ModelTimeout);
+            }
+            Ok(ModelResponse::FinalText("recovered".to_owned()))
+        }
+    }
+    let temp = tempfile::tempdir().unwrap();
+    let model = Arc::new(TimeoutModel::default());
+    let handle = SessionHandle::new(
+        SessionStore::new(temp.path().to_owned()),
+        SessionSettings::new(temp.path().to_owned()),
+        |_| Ok(Arc::clone(&model)),
+    )
+    .await
+    .unwrap();
+    let first = handle
+        .submit_round("first".to_owned())
+        .await
+        .unwrap()
+        .unwrap();
+    model.started.notified().await;
+    let second = handle
+        .submit_round("second".to_owned())
+        .await
+        .unwrap()
+        .unwrap();
+    model.release.notify_one();
+    let mut finished = Vec::new();
+    handle
+        .join_with_events(|event| match event {
+            Event::Finished { id, outcome } => {
+                if id == first {
+                    assert!(matches!(
+                        outcome,
+                        RoundOutcome::Failed(HarnessError::ModelTimeout)
+                    ));
+                } else {
+                    assert!(
+                        matches!(outcome, RoundOutcome::Completed(text) if text == "recovered")
+                    );
+                }
+                finished.push(id);
+            }
+            Event::Started(id) if id == second => {
+                assert_eq!(finished, std::slice::from_ref(&first))
+            }
+            Event::SessionStopped { .. } => panic!("model timeout stopped the session"),
+            _ => {}
+        })
+        .await
+        .unwrap();
+    assert_eq!(finished, [first, second]);
+}
+
+#[tokio::test]
 async fn tool_mode_change_is_rejected_while_running_or_queued() {
     use crate::{SessionHandle, SessionSettings, SessionStore, tools::ToolMode};
 

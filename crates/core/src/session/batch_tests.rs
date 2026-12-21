@@ -4,8 +4,8 @@ use rusqlite::Connection;
 use tokio::sync::{Notify, mpsc};
 
 use crate::{
-    Event, HarnessError, Op, Result, RoundId, RoundOutcome, SessionHandle, SessionSettings,
-    SessionStore, ToolCallOutcome,
+    Event, HarnessError, Op, Result, RoundId, RoundOutcome, SessionFailure, SessionHandle,
+    SessionSettings, SessionStore, ToolCallOutcome,
     model::{
         HistoryItem, Model, ModelResponse, Prompt, ScriptedModel, ToolBatch, ToolCall,
         ToolDefinition,
@@ -51,6 +51,7 @@ enum Mode {
     Cancel,
     Panic,
     WriteFailure,
+    CleanupFailure,
 }
 
 struct Gate {
@@ -111,6 +112,11 @@ impl Tool for Probe {
                     .register_cleanup(async move {
                         gate.cleaning.notify_one();
                         gate.clean_release.notified().await;
+                        if matches!(gate.mode, Mode::CleanupFailure) {
+                            return Err(HarnessError::ToolCleanup(
+                                "test cleanup failed".to_owned(),
+                            ));
+                        }
                         Ok(())
                     })
                     .unwrap();
@@ -121,7 +127,7 @@ impl Tool for Probe {
                         self.gate.release.notified().await;
                         panic!("test tool panic");
                     }
-                    Mode::WriteFailure => self.gate.release.notified().await,
+                    Mode::WriteFailure | Mode::CleanupFailure => self.gate.release.notified().await,
                 }
             }
             ToolOutput {
@@ -302,7 +308,12 @@ async fn all_calls_are_durable_before_dispatch_and_timeout_allows_the_batch_to_c
 
 #[tokio::test]
 async fn cancellation_panic_and_failed_result_write_wait_for_cleanup_and_fence_the_queue() {
-    for mode in [Mode::Cancel, Mode::Panic, Mode::WriteFailure] {
+    for mode in [
+        Mode::Cancel,
+        Mode::Panic,
+        Mode::WriteFailure,
+        Mode::CleanupFailure,
+    ] {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("sessions.sqlite3");
         let store = SessionStore::new(dir.path().to_path_buf());
@@ -363,6 +374,7 @@ async fn cancellation_panic_and_failed_result_write_wait_for_cleanup_and_fence_t
         gate.clean_release.notify_one();
         let mut finalized = false;
         let mut started_next = false;
+        let mut failure = None;
         handle.join_with_events(|event| match event {
             Event::Finished { id, outcome } if id == first => {
                 assert!(!finalized);
@@ -376,6 +388,7 @@ async fn cancellation_panic_and_failed_result_write_wait_for_cleanup_and_fence_t
                         assert_eq!(round_status(&conn, &first), "failed");
                     }
                     Mode::WriteFailure => assert!(matches!(outcome, RoundOutcome::Failed(HarnessError::SessionStorage(_)))),
+                    Mode::CleanupFailure => assert!(matches!(outcome, RoundOutcome::Failed(HarnessError::ToolCleanup(_)))),
                     Mode::Timeout => unreachable!(),
                 }
                 finalized = true;
@@ -383,6 +396,10 @@ async fn cancellation_panic_and_failed_result_write_wait_for_cleanup_and_fence_t
             Event::Started(id) if id == second => {
                 assert!(finalized);
                 started_next = true;
+            }
+            Event::SessionStopped { reason } => {
+                assert!(finalized);
+                assert!(failure.replace(reason).is_none());
             }
             _ => {}
         }).await.unwrap();
@@ -392,7 +409,7 @@ async fn cancellation_panic_and_failed_result_write_wait_for_cleanup_and_fence_t
         assert!(invocations.try_recv().is_err());
         let expected = match mode {
             Mode::Cancel => ["succeeded", "cancelled", "not_started"],
-            Mode::Panic => ["succeeded", "failed", "not_started"],
+            Mode::Panic | Mode::CleanupFailure => ["succeeded", "failed", "not_started"],
             Mode::WriteFailure => ["succeeded", "running", "pending"],
             Mode::Timeout => unreachable!(),
         };
@@ -403,8 +420,14 @@ async fn cancellation_panic_and_failed_result_write_wait_for_cleanup_and_fence_t
                 .collect::<Vec<_>>(),
             expected
         );
-        assert_eq!(started_next, !matches!(mode, Mode::WriteFailure));
-        if matches!(mode, Mode::WriteFailure) {
+        let expected_failure = match mode {
+            Mode::WriteFailure => Some(SessionFailure::Storage),
+            Mode::CleanupFailure => Some(SessionFailure::Cleanup),
+            _ => None,
+        };
+        assert_eq!(failure, expected_failure);
+        assert_eq!(started_next, failure.is_none());
+        if failure.is_some() {
             assert_eq!(round_status(&conn, &second), "queued");
             assert!(prompts.try_recv().is_err());
         }

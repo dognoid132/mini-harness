@@ -19,15 +19,42 @@ const EVENT_CAPACITY: usize = 32;
 
 pub struct SessionHandle {
     session_id: SessionId,
-    _session: Arc<Session>,
+    session: Arc<Session>,
     io: SessionIO,
-    worker: JoinHandle<Result<()>>,
+    worker: SessionWorker,
     resume_transcript: Vec<ConversationTurn>,
 }
 
 struct SessionIO {
     tx_submission: mpsc::Sender<Submission>,
     rx_event: mpsc::Receiver<Event>,
+}
+
+enum SessionWorker {
+    Running(JoinHandle<Result<()>>),
+    Exited(Result<()>),
+}
+
+impl SessionWorker {
+    async fn next_event(&mut self, events: &mut mpsc::Receiver<Event>) -> Option<Event> {
+        if let Self::Running(worker) = self {
+            tokio::select! {
+                event = events.recv() => return event,
+                result = worker => {
+                    *self = Self::Exited(result.unwrap_or_else(|error| Err(error.into())));
+                    events.close();
+                }
+            }
+        }
+        events.recv().await
+    }
+
+    async fn join(self) -> Result<()> {
+        match self {
+            Self::Running(worker) => worker.await?,
+            Self::Exited(result) => result,
+        }
+    }
 }
 
 impl SessionHandle {
@@ -64,6 +91,10 @@ impl SessionHandle {
 
     pub fn session_id(&self) -> SessionId {
         self.session_id
+    }
+
+    pub fn is_closed(&self) -> bool {
+        self.io.tx_submission.is_closed() || self.session.failure().is_some()
     }
 
     pub fn take_resume_transcript(&mut self) -> Vec<ConversationTurn> {
@@ -113,12 +144,12 @@ impl SessionHandle {
         .await?;
         Ok(Self {
             session_id,
-            _session: session,
+            session,
             io: SessionIO {
                 tx_submission,
                 rx_event,
             },
-            worker,
+            worker: SessionWorker::Running(worker),
             resume_transcript: transcript,
         })
     }
@@ -152,13 +183,13 @@ impl SessionHandle {
     }
 
     pub async fn next_event(&mut self) -> Option<Event> {
-        self.io.rx_event.recv().await
+        self.worker.next_event(&mut self.io.rx_event).await
     }
 
     pub async fn join(self) -> Result<()> {
         // Close both endpoints before joining so the worker can finish without a caller.
         drop(self.io);
-        self.worker.await?
+        self.worker.join().await
     }
 
     /// Close the submission endpoint and deliver remaining events while the worker exits.
@@ -170,21 +201,12 @@ impl SessionHandle {
         drop(tx_submission);
         let mut worker = self.worker;
 
-        let worker_result = loop {
-            tokio::select! {
-                result = &mut worker => break result,
-                event = rx_event.recv() => match event {
-                    Some(event) => on_event(event),
-                    None => break worker.await,
-                },
-            }
-        };
-
-        // The handle still keeps Session alive, so close the receiver after the worker exits.
-        rx_event.close();
-        while let Some(event) = rx_event.recv().await {
+        while let Some(event) = worker.next_event(&mut rx_event).await {
             on_event(event);
         }
-        worker_result?
+        worker.join().await
     }
 }
+
+#[cfg(test)]
+mod tests;

@@ -10,6 +10,22 @@ pub struct ModelSettings {
     pub request_timeout: Duration,
 }
 
+impl ModelSettings {
+    pub(crate) fn validate(&self) -> Result<()> {
+        if self.name.trim().is_empty() {
+            return Err(HarnessError::InvalidSessionSettings(
+                "model name must not be empty",
+            ));
+        }
+        if self.request_timeout.is_zero() {
+            return Err(HarnessError::InvalidSessionSettings(
+                "model request timeout must be positive",
+            ));
+        }
+        Ok(())
+    }
+}
+
 impl Default for ModelSettings {
     fn default() -> Self {
         Self {
@@ -104,12 +120,10 @@ impl SessionSettings {
                 "workspace must be an absolute path",
             ));
         }
-        if self.max_steps == 0
-            || self.model.request_timeout.is_zero()
-            || self.model.name.trim().is_empty()
-        {
+        self.model.validate()?;
+        if self.max_steps == 0 {
             return Err(HarnessError::InvalidSessionSettings(
-                "model name, timeout and step limit must be set",
+                "step limit must be positive",
             ));
         }
         let limits = &self.context;

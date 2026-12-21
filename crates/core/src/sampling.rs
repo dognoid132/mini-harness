@@ -2,7 +2,7 @@ use std::collections::{BTreeSet, HashSet};
 
 use crate::{
     Event, HarnessError, Result, ToolCallOutcome,
-    model::{Model, ModelResponse, ToolBatch},
+    model::{Model, ModelResponse, ToolBatch, request_model},
     round::RoundContext,
     task::TaskContext,
     tools::ToolSetup,
@@ -24,7 +24,8 @@ pub(crate) async fn run_step(
 ) -> Result<StepOutcome> {
     let session = &context.session;
     let router = tools.build_router(model.supports_tool_calls(), discovered);
-    let limits = &session.settings().context;
+    let settings = session.settings();
+    let limits = &settings.context;
     let prompt = session.context_snapshot().chat_prompt(
         round.instructions.clone(),
         number,
@@ -41,17 +42,22 @@ pub(crate) async fn run_step(
         });
     }
 
-    let response = tokio::select! {
-        biased;
-        _ = context.cancellation.cancelled() => return Ok(StepOutcome::Cancelled),
-        result = model.generate(prompt) => result?,
+    let Some(response) = request_model(
+        model,
+        prompt,
+        settings.model.request_timeout,
+        &context.cancellation,
+    )
+    .await?
+    else {
+        return Ok(StepOutcome::Cancelled);
     };
     let batch = match response {
         ModelResponse::FinalText(reply) => return Ok(StepOutcome::Finished(reply)),
         ModelResponse::ToolCalls(batch) => batch,
     };
 
-    let execution = &session.settings().execution;
+    let execution = &settings.execution;
     validate_batch(&batch, execution.max_calls_per_step)?;
     if !session.is_round_running(&round.id) {
         return Ok(StepOutcome::Cancelled);

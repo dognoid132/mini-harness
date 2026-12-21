@@ -1,12 +1,23 @@
-use std::sync::Arc;
+use std::{fs, sync::Arc, time::Duration};
 
+use rusqlite::{Connection, params};
 use tempfile::TempDir;
 
+use super::sqlite::{
+    DATABASE_NAME, SCHEMA_VERSION, create_session, initialize_schema, load_session, open_database,
+};
 use super::*;
 use crate::{
-    Event, SessionHandle,
+    Event, HarnessError, SessionFailure, SessionHandle,
+    context_manager::RoundInterruption,
     model::{ModelResponse, ScriptedModel, ToolCall},
 };
+
+pub(in crate::session) fn test_stored_session(settings: SessionSettings) -> StoredSession {
+    let mut connection = Connection::open_in_memory().unwrap();
+    initialize_schema(&mut connection).unwrap();
+    create_session(connection, SessionId::new(), settings, None).unwrap()
+}
 
 fn fixture() -> (TempDir, SessionStore, SessionSettings) {
     let directory = tempfile::tempdir().unwrap();
@@ -24,6 +35,31 @@ fn tool_call() -> ToolCall {
         arguments: r#"{"text":"saved"}"#.to_owned(),
         assistant_text: None,
     }
+}
+
+#[tokio::test]
+async fn cloned_store_respects_writer_lock_and_latest_exclusion() {
+    let (_directory, store, settings) = fixture();
+    let other = store.clone();
+    let first = store.create(settings.clone()).await.unwrap().writer.id();
+    let active = store.create(settings).await.unwrap();
+    let second = active.writer.id();
+    assert_eq!(other.latest(Some(second)).await.unwrap(), Some(first));
+    assert!(
+        matches!(other.delete(second).await, Err(HarnessError::SessionInUse(id)) if id == second)
+    );
+
+    drop(active);
+    let reopened = other.load(second).await.unwrap();
+    assert!(
+        matches!(store.delete(second).await, Err(HarnessError::SessionInUse(id)) if id == second)
+    );
+    drop(reopened);
+    other.delete(second).await.unwrap();
+    assert_eq!(store.latest(None).await.unwrap(), Some(first));
+    assert!(
+        matches!(store.load(second).await, Err(HarnessError::SessionNotFound(id)) if id == second)
+    );
 }
 
 #[tokio::test]
@@ -71,6 +107,7 @@ async fn receipt_and_finished_follow_durable_writes() {
     let stored = load_session(
         open_database(&directory.path().join(DATABASE_NAME)).unwrap(),
         session_id,
+        None,
     )
     .unwrap();
     assert_eq!(stored.settings, settings);
@@ -102,7 +139,7 @@ async fn receipt_and_finished_follow_durable_writes() {
 #[tokio::test]
 async fn failed_acceptance_does_not_acknowledge_a_round() {
     let (directory, store, settings) = fixture();
-    let handle = SessionHandle::new(store.clone(), settings, |_| {
+    let mut handle = SessionHandle::new(store.clone(), settings, |_| {
         Ok(Arc::new(ScriptedModel::default()))
     })
     .await
@@ -114,19 +151,39 @@ async fn failed_acceptance_does_not_acknowledge_a_round() {
 
     assert!(matches!(
         handle.submit_round("unsaved".to_owned()).await,
-        Err(HarnessError::SessionStorage(_))
+        Err(HarnessError::SessionStorage(source)) if source.is::<rusqlite::Error>()
     ));
     let stored = load_session(
         open_database(&directory.path().join(DATABASE_NAME)).unwrap(),
         handle.session_id(),
+        None,
     )
     .unwrap();
     assert!(stored.history.items.is_empty());
-    assert_eq!(stored.writer.revision, 0);
-    handle
-        .join_with_events(|event| assert!(!matches!(event, Event::Queued(_))))
-        .await
+    let revision: i64 = connection
+        .query_row(
+            "SELECT revision FROM sessions WHERE id = ?1",
+            [handle.session_id().to_string()],
+            |row| row.get(0),
+        )
         .unwrap();
+    assert_eq!(revision, 0);
+    tokio::time::timeout(Duration::from_secs(3), async {
+        assert!(matches!(
+            handle.next_event().await,
+            Some(Event::SessionStopped {
+                reason: SessionFailure::Storage
+            })
+        ));
+        assert!(handle.next_event().await.is_none());
+        assert!(matches!(
+            handle.is_idle().await,
+            Err(HarnessError::SessionClosed)
+        ));
+        handle.join().await.unwrap();
+    })
+    .await
+    .unwrap();
 }
 
 #[tokio::test]
@@ -179,9 +236,11 @@ async fn failed_final_write_rolls_back_and_stops_the_queue() {
     release.send(()).unwrap();
 
     let mut failed = false;
+    let mut stopped = false;
     handle
         .join_with_events(|event| match event {
             Event::Finished { id, outcome } => {
+                assert!(!failed && !stopped);
                 assert_eq!(id, first);
                 assert!(matches!(
                     outcome,
@@ -190,11 +249,16 @@ async fn failed_final_write_rolls_back_and_stops_the_queue() {
                 failed = true;
             }
             Event::Started(id) => assert_ne!(id, second),
+            Event::SessionStopped { reason } => {
+                assert!(failed && !stopped);
+                assert_eq!(reason, SessionFailure::Storage);
+                stopped = true;
+            }
             _ => {}
         })
         .await
         .unwrap();
-    assert!(failed);
+    assert!(stopped);
     let rows: Vec<String> = {
         let mut query = connection
             .prepare("SELECT status FROM rounds ORDER BY sequence")
@@ -251,6 +315,7 @@ async fn a_stale_session_cannot_commit_over_a_newer_revision() {
     let mut stale = load_session(
         open_database(&directory.path().join(DATABASE_NAME)).unwrap(),
         first.id(),
+        None,
     )
     .unwrap()
     .writer;
@@ -258,11 +323,12 @@ async fn a_stale_session_cannot_commit_over_a_newer_revision() {
         .apply(&RoundId::new(), Change::Queue(RoundRequest::Compact))
         .unwrap();
 
-    assert!(matches!(
-        stale.apply(&RoundId::new(), Change::Queue(RoundRequest::Compact)),
-        Err(HarnessError::SessionWriteConflict)
-    ));
-    assert_eq!(stale.revision, 0);
+    for _ in 0..2 {
+        assert!(matches!(
+            stale.apply(&RoundId::new(), Change::Queue(RoundRequest::Compact)),
+            Err(HarnessError::SessionWriteConflict)
+        ));
+    }
 }
 
 #[tokio::test]
@@ -407,7 +473,8 @@ async fn upgrading_v3_backfills_only_cancelled_dialogue_markers() {
     db.execute_batch(include_str!("migration_v2.sql")).unwrap();
     db.execute_batch(include_str!("migration_v3.sql")).unwrap();
     let session = SessionId::new();
-    let stored = create_session(db, session, settings).unwrap();
+    let stored = create_session(db, session, settings, None).unwrap();
+    let connection = Connection::open(directory.path().join(DATABASE_NAME)).unwrap();
     let mut writer = stored.writer;
     let input = RoundId::new();
     let compact = RoundId::new();
@@ -420,8 +487,7 @@ async fn upgrading_v3_backfills_only_cancelled_dialogue_markers() {
     ] {
         writer.apply(round, Change::Queue(request.clone())).unwrap();
         writer.apply(round, Change::Start(request)).unwrap();
-        writer
-            .connection
+        connection
             .execute(
                 "UPDATE rounds SET status = 'cancelled' WHERE id = ?1",
                 [round.to_string()],
@@ -439,7 +505,7 @@ async fn upgrading_v3_backfills_only_cancelled_dialogue_markers() {
             ]
         );
         assert!(restored.history.transcript.is_empty());
-        let count: i64 = restored.writer.connection.query_row(
+        let count: i64 = connection.query_row(
             "SELECT COUNT(*) FROM history WHERE json_type(payload, '$.round_interrupted') IS NOT NULL",
             [], |row| row.get(0)
         ).unwrap();

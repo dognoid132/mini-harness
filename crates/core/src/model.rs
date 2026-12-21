@@ -1,7 +1,9 @@
 mod deepseek;
+mod request;
 
 pub use crate::context_manager::{HistoryItem, RoundInterruption, ToolBatch, ToolCall};
 pub use deepseek::DeepSeekModel;
+pub(crate) use request::request_model;
 
 use crate::{Result, tools::JsonSchema};
 use std::{future::Future, sync::Arc};
@@ -57,6 +59,8 @@ fn estimate_encoded_input(input: &serde_json::Value, messages: usize) -> Result<
         .saturating_add(messages.saturating_mul(8)))
 }
 
+#[cfg(test)]
+mod contract_tests;
 #[cfg(test)]
 mod scripted;
 #[cfg(test)]

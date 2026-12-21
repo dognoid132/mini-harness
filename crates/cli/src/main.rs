@@ -88,15 +88,20 @@ async fn current_or_new<'a>(
     slot: &'a mut Option<SessionHandle>,
     store: &SessionStore,
     settings: &SessionSettings,
-) -> anyhow::Result<&'a mut SessionHandle> {
+) -> Option<&'a mut SessionHandle> {
     match slot {
-        Some(session_handle) => Ok(session_handle),
+        Some(session_handle) => Some(session_handle),
         None => {
-            let session_handle = SessionHandle::new(store.clone(), settings.clone(), session_model)
-                .await
-                .context("opening a new session")?;
+            let session_handle =
+                match SessionHandle::new(store.clone(), settings.clone(), session_model).await {
+                    Ok(handle) => handle,
+                    Err(error) => {
+                        eprintln!("Cannot open a new session: {error}");
+                        return None;
+                    }
+                };
             eprintln!("New session {}", session_handle.session_id());
-            Ok(slot.insert(session_handle))
+            Some(slot.insert(session_handle))
         }
     }
 }
@@ -109,12 +114,24 @@ async fn read_event(slot: &mut Option<SessionHandle>) -> Option<Event> {
 }
 
 async fn shutdown_session(mut session_handle: SessionHandle) -> anyhow::Result<()> {
-    let shutdown = submit_op(&mut session_handle, Op::Shutdown).await;
+    let request = session_handle.submit_op(Op::Shutdown);
+    let shutdown = while_reading_events(&mut session_handle, request).await;
     session_handle
         .join_with_events(print_event)
         .await
         .context("joining the session worker")?;
-    shutdown
+    match shutdown {
+        Ok(_) | Err(HarnessError::SessionClosed) => Ok(()),
+        Err(error) => Err(error).context("stopping the session"),
+    }
+}
+
+async fn retire_session(slot: &mut Option<SessionHandle>) {
+    if let Some(handle) = slot.take()
+        && let Err(error) = handle.join_with_events(print_event).await
+    {
+        eprintln!("Session worker stopped: {error}. Use /resume or start a new session.");
+    }
 }
 
 async fn run_repl(
@@ -134,11 +151,10 @@ async fn run_repl(
                 let input = line.trim();
                 if input.is_empty() { continue }
                 let Some(command_text) = input.strip_prefix('/') else {
-                    let session_handle = current_or_new(slot, store, settings).await?;
-                    let submission = session_handle.submit_round(input.to_owned());
-                    while_reading_events(session_handle, submission)
-                        .await
-                        .context("submitting round input")?;
+                    if let Some(handle) = current_or_new(slot, store, settings).await {
+                        let submission = handle.submit_round(input.to_owned());
+                        session_request(slot, submission).await;
+                    }
                     continue;
                 };
                 let parsed = LineCommand::try_parse_from(
@@ -159,27 +175,37 @@ async fn run_repl(
                             continue;
                         };
                         let request = handle.submit_op(Op::SetToolMode { mode });
-                        match while_reading_events(handle, request).await {
-                            Ok(_) => eprintln!("Session tool mode: {mode}"),
-                            Err(error @ HarnessError::SessionBusy) => eprintln!("{error}"),
-                            Err(error) => return Err(error).context("saving the session tool mode"),
+                        if session_request(slot, request).await.is_some() {
+                            eprintln!("Session tool mode: {mode}");
                         }
                     }
-                    Command::Compact => submit_op(current_or_new(slot, store, settings).await?, Op::Compact).await?,
+                    Command::Compact => {
+                        if let Some(handle) = current_or_new(slot, store, settings).await {
+                            let request = handle.submit_op(Op::Compact);
+                            session_request(slot, request).await;
+                        }
+                    }
                     Command::Cancel { round_id } => match slot.as_mut() {
-                        Some(session_handle) => submit_op(session_handle, Op::Cancel { round_id }).await?,
+                        Some(handle) => {
+                            let request = handle.submit_op(Op::Cancel { round_id });
+                            session_request(slot, request).await;
+                        }
                         None => eprintln!("No active round"),
                     },
-                    Command::Resume { session_id } => resume(slot, session_id, store).await?,
+                    Command::Resume { session_id } => resume(slot, session_id, store).await,
                     Command::Delete { session_id } => {
                         delete_session(store, slot.as_ref().map(SessionHandle::session_id), session_id).await;
                     }
                 }
             }
-            event = read_event(slot) => {
-                let event = event.ok_or(HarnessError::SessionClosed).context("reading session events")?;
-                print_event(event);
-            }
+            event = read_event(slot) => match event {
+                Some(event @ Event::SessionStopped { .. }) => {
+                    print_event(event);
+                    retire_session(slot).await;
+                }
+                Some(event) => print_event(event),
+                None => retire_session(slot).await,
+            },
         }
     }
 }
@@ -196,19 +222,15 @@ async fn delete_session(store: &SessionStore, current: Option<SessionId>, target
     }
 }
 
-async fn resume(
-    slot: &mut Option<SessionHandle>,
-    target: Option<SessionId>,
-    store: &SessionStore,
-) -> anyhow::Result<()> {
-    let current = slot.as_ref().map(SessionHandle::session_id);
+async fn resume(slot: &mut Option<SessionHandle>, target: Option<SessionId>, store: &SessionStore) {
     if let Some(session_handle) = slot.as_mut() {
         let idle = session_handle.is_idle();
-        if !while_reading_events(session_handle, idle).await? {
+        if session_request(slot, idle).await == Some(false) {
             eprintln!("Session is busy; try /resume after its rounds finish");
-            return Ok(());
+            return;
         }
     }
+    let current = slot.as_ref().map(SessionHandle::session_id);
     let target_lookup = match (target, current) {
         (Some(id), _) => Ok(Some(id)),
         (None, _) => store.latest(current).await,
@@ -217,42 +239,55 @@ async fn resume(
         Ok(Some(id)) => id,
         Ok(None) => {
             eprintln!("No other saved session");
-            return Ok(());
+            return;
         }
         Err(error) => {
             eprintln!("Resume failed: {error}");
-            return Ok(());
+            return;
         }
     };
     if current == Some(target_id) {
         eprintln!("Already in session {target_id}");
-        return Ok(());
+        return;
     }
 
     let mut new_handle = match SessionHandle::get(store.clone(), target_id, session_model).await {
         Ok(session_handle) => session_handle,
         Err(error) => {
             eprintln!("Resume failed: {error}");
-            return Ok(());
+            if let Some(id) = current {
+                eprintln!("Still in session {id}.");
+            }
+            return;
         }
     };
     let transcript = new_handle.take_resume_transcript();
-    if let Some(old_handle) = slot.replace(new_handle) {
-        shutdown_session(old_handle).await?;
+    if let Some(old_handle) = slot.replace(new_handle)
+        && let Err(error) = shutdown_session(old_handle).await
+    {
+        eprintln!("Previous session stopped: {error:#}");
     }
     eprintln!("Resumed session {target_id}");
     for turn in transcript {
         println!("You: {}\nAssistant: {}", turn.prompt, turn.reply);
     }
-    Ok(())
 }
 
-async fn submit_op(session_handle: &mut SessionHandle, op: Op) -> anyhow::Result<()> {
-    let send = session_handle.submit_op(op);
-    while_reading_events(session_handle, send)
-        .await
-        .context("submitting a session operation")?;
-    Ok(())
+async fn session_request<T>(
+    slot: &mut Option<SessionHandle>,
+    request: impl Future<Output = harness_core::Result<T>>,
+) -> Option<T> {
+    let handle = slot.as_mut()?;
+    match while_reading_events(handle, request).await {
+        Ok(reply) => Some(reply),
+        Err(error) => {
+            eprintln!("Session request failed: {error}");
+            if handle.is_closed() {
+                retire_session(slot).await;
+            }
+            None
+        }
+    }
 }
 
 // Drain the bounded event channel while waiting for a reply so the session loop can keep running.
@@ -263,6 +298,7 @@ async fn while_reading_events<T>(
     tokio::pin!(request);
     loop {
         tokio::select! {
+            biased;
             result = &mut request => return result,
             event = session_handle.next_event() => match event {
                 Some(event) => print_event(event),
@@ -274,6 +310,11 @@ async fn while_reading_events<T>(
 
 fn print_event(event: Event) {
     match event {
+        Event::SessionStopped { reason } => {
+            eprintln!(
+                "Session stopped: {reason}. Queued work will not run. Use /resume or start a new session."
+            );
+        }
         Event::Queued(id) => println!("queued {id}"),
         Event::Started(id) => println!("started {id}"),
         Event::ToolStarted {

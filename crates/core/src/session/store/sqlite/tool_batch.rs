@@ -1,6 +1,7 @@
 use rusqlite::{Transaction, params};
 
-use super::{ToolCompletion, append};
+use super::super::ToolCompletion;
+use super::append;
 use crate::{
     HarnessError, Result, ToolCallOutcome, context_manager::HistoryItem, model::ToolBatch,
 };
@@ -163,19 +164,9 @@ pub(super) fn finish_remaining(
     let mut visible = Vec::new();
     let mut completed = Vec::with_capacity(open.len());
     for (step, call_id, status) in open {
-        let (outcome, text) = match (status.as_str(), cancelled) {
-            ("pending", _) => (
-                ToolCallOutcome::NotStarted,
-                "tool was not started before the round ended",
-            ),
-            ("running", true) => (
-                ToolCallOutcome::Cancelled,
-                "tool execution ended before a result was saved (cancelled)",
-            ),
-            ("running", false) => (
-                ToolCallOutcome::Failed,
-                "tool execution ended before a result was saved (failed)",
-            ),
+        let running = match status.as_str() {
+            "pending" => false,
+            "running" => true,
             _ => {
                 return Err(HarnessError::InvalidSessionRecord(
                     "invalid outstanding tool status",
@@ -184,12 +175,7 @@ pub(super) fn finish_remaining(
         };
         let step = usize::try_from(step)
             .map_err(|_| HarnessError::InvalidSessionRecord("invalid tool step"))?;
-        let result = ToolCompletion {
-            step,
-            call_id,
-            outcome,
-            text: text.to_owned(),
-        };
+        let result = ToolCompletion::interrupted(step, call_id, running, cancelled);
         visible.extend(record_result(tx, session, round, &result, &status)?);
         completed.push(result);
     }

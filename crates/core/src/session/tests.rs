@@ -7,14 +7,8 @@ use crate::{
 };
 
 pub(super) fn test_session(events: mpsc::Sender<Event>) -> Arc<Session> {
-    let mut connection = rusqlite::Connection::open_in_memory().unwrap();
-    store::initialize_schema(&mut connection).unwrap();
-    let stored = store::create_session(
-        connection,
-        SessionId::new(),
-        SessionSettings::new(std::env::current_dir().unwrap()),
-    )
-    .unwrap();
+    let stored =
+        store::tests::test_stored_session(SessionSettings::new(std::env::current_dir().unwrap()));
     Session::new(stored, events).0
 }
 

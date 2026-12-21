@@ -13,7 +13,7 @@ pub mod tools;
 pub use config::{ContextLimits, ExecutionLimits, ModelSettings, SessionSettings};
 pub use context_manager::ConversationTurn;
 pub use error::{HarnessError, Result};
-pub use protocol::{ClientOp, Event, Op, ToolCallOutcome};
+pub use protocol::{ClientOp, Event, Op, SessionFailure, ToolCallOutcome};
 pub use round::{RoundId, RoundOutcome};
 pub use session::{SessionId, store::SessionStore};
 pub use session_handle::SessionHandle;

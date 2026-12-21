@@ -48,6 +48,11 @@ It does not enable additional tools. `/resume` restores the saved mode even
 if the new process starts with a different `--tool-mode`. A busy session
 rejects the change; retry after all queued rounds finish.
 
+If saving a session or cleaning up a tool fails, the REPL reports that the
+session stopped. Queued work does not run. Use `/resume <session_id>` to
+open another session, or ask a question to start a new one. Check the file
+before retrying an edit whose result could not be saved.
+
 On macOS, run the native process tests from a terminal that can launch
 Seatbelt, outside any outer command sandbox:
 

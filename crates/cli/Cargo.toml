@@ -12,3 +12,8 @@ anyhow = "1"
 harness_core = { package = "core", version = "0.1.0", path = "../core" }
 clap = { workspace = true, features = ["derive"] }
 tokio = { workspace = true, features = ["rt", "macros", "io-util", "io-std"] }
+
+[dev-dependencies]
+rusqlite = { version = "0.40.2", features = ["bundled"] }
+tempfile = "3"
+tokio = { workspace = true, features = ["process", "time"] }

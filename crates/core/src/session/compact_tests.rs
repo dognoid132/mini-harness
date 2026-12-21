@@ -5,7 +5,7 @@ use std::{
 };
 
 use rusqlite::Connection;
-use tokio::sync::{Notify, mpsc};
+use tokio::sync::{Notify, mpsc, oneshot};
 
 use crate::{
     ContextLimits, Event, HarnessError, Op, Result, RoundId, RoundOutcome, SessionHandle,
@@ -13,11 +13,13 @@ use crate::{
     model::{HistoryItem, Model, ModelResponse, Prompt, ToolCall},
 };
 
+mod boundaries;
+
 enum Response {
     Text(String),
     Tool(ToolCall),
+    Deferred(oneshot::Receiver<Result<ModelResponse>>),
     Wait(Arc<Notify>),
-    Timeout,
 }
 
 struct RecordingModel {
@@ -37,11 +39,11 @@ impl Model for RecordingModel {
         match response {
             Response::Text(text) => Ok(ModelResponse::FinalText(text)),
             Response::Tool(call) => Ok(ModelResponse::ToolCalls(call.into())),
+            Response::Deferred(response) => response.await.unwrap(),
             Response::Wait(started) => {
                 started.notify_one();
                 std::future::pending().await
             }
-            Response::Timeout => Err(HarnessError::ModelTimeout),
         }
     }
 }
@@ -262,9 +264,13 @@ async fn repeated_compact_advances_the_boundary_and_resume_keeps_the_transcript(
     handle.join_with_events(|_| {}).await.unwrap();
 }
 
+fn seed_question(question: &str) -> String {
+    format!("{question}: {}", "prior context ".repeat(20))
+}
+
 async fn seed_summary(handle: &mut SessionHandle) {
     for question in ["first", "second", "third"] {
-        let material = format!("{question}: {}", "prior context ".repeat(20));
+        let material = seed_question(question);
         assert!(matches!(
             ask(handle, &material).await,
             RoundOutcome::Completed(_)
@@ -279,9 +285,12 @@ async fn seed_summary(handle: &mut SessionHandle) {
 
 #[tokio::test]
 async fn cancelling_or_timing_out_compact_preserves_the_current_summary() {
+    use std::time::Duration;
+
     let directory = tempfile::tempdir().unwrap();
     let store = SessionStore::new(directory.path().to_path_buf());
-    let settings = SessionSettings::new(directory.path().to_path_buf());
+    let mut settings = SessionSettings::new(directory.path().to_path_buf());
+    settings.model.request_timeout = Duration::from_millis(250);
     let started = Arc::new(Notify::new());
     let (model, mut prompts) = model(vec![
         text("a"),
@@ -290,7 +299,7 @@ async fn cancelling_or_timing_out_compact_preserves_the_current_summary() {
         text("original summary"),
         text("d"),
         Response::Wait(Arc::clone(&started)),
-        Response::Timeout,
+        Response::Wait(Arc::clone(&started)),
         text("still using original"),
     ]);
     let mut handle = SessionHandle::new(store, settings, |_| Ok(model))
@@ -316,7 +325,9 @@ async fn cancelling_or_timing_out_compact_preserves_the_current_summary() {
     ));
     assert_eq!(saved_summary(directory.path()), before);
     assert!(matches!(
-        compact(&mut handle).await,
+        tokio::time::timeout(Duration::from_secs(5), compact(&mut handle))
+            .await
+            .expect("the hanging summary request did not time out"),
         RoundOutcome::Failed(HarnessError::ModelTimeout)
     ));
     assert_eq!(saved_summary(directory.path()), before);

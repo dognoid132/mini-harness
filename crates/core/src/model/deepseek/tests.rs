@@ -4,6 +4,56 @@ use std::sync::Arc;
 use crate::tools::{EchoTool, Tool};
 
 #[test]
+fn model_settings_select_the_wire_name_and_capabilities() {
+    let prompt = Prompt {
+        instructions: None,
+        summary: None,
+        max_output_tokens: 128,
+        history: Arc::new(vec![HistoryItem::User("hello".into())]),
+        step: 1,
+        tools: vec![EchoTool.definition()],
+    };
+    for name in ["deepseek-flash", "deepseek-v4-pro"] {
+        let settings = ModelSettings {
+            name: name.into(),
+            ..ModelSettings::default()
+        };
+        let adapter = DeepSeekModel::with_settings(None, &settings).unwrap();
+        assert_eq!(adapter.context_window_tokens(), Some(1_000_000));
+        assert!(adapter.supports_tool_calls());
+        let body = request_body(adapter.model, &prompt);
+        assert_eq!(body["model"], name);
+        assert_eq!(
+            adapter.estimate_input_tokens(&prompt).unwrap(),
+            estimate_encoded_input(&body, 1).unwrap()
+        );
+    }
+}
+
+#[test]
+fn invalid_or_unknown_model_settings_fail_before_a_request() {
+    let mut settings = ModelSettings::default();
+    for name in ["retired-model", "deepseek-flash ", "DEEPSEEK-FLASH"] {
+        settings.name = name.into();
+        assert!(matches!(
+            DeepSeekModel::with_settings(None, &settings),
+            Err(HarnessError::UnsupportedModel { provider: "deepseek", name: actual }) if actual == name
+        ));
+    }
+    settings.name = "  ".into();
+    assert!(matches!(
+        DeepSeekModel::with_settings(None, &settings),
+        Err(HarnessError::InvalidSessionSettings(_))
+    ));
+    settings.name = "deepseek-flash".into();
+    settings.request_timeout = std::time::Duration::ZERO;
+    assert!(matches!(
+        DeepSeekModel::with_settings(None, &settings),
+        Err(HarnessError::InvalidSessionSettings(_))
+    ));
+}
+
+#[test]
 fn encodes_conversation_and_tool_pair_for_follow_up() {
     let call = ToolCall {
         id: "call-1".to_owned(),
@@ -30,7 +80,7 @@ fn encodes_conversation_and_tool_pair_for_follow_up() {
         tools: vec![EchoTool.definition()],
     };
 
-    let body = request_body("deepseek-flash", &prompt);
+    let body = request_body(DeepSeekModelId::Flash, &prompt);
     assert_eq!(body["model"], "deepseek-flash");
     assert_eq!(body["thinking"]["type"], "disabled");
     assert_eq!(body["stream"], false);
@@ -53,7 +103,7 @@ fn encodes_conversation_and_tool_pair_for_follow_up() {
     let mut text_only = prompt.clone();
     text_only.tools.clear();
     assert!(
-        request_body("deepseek-flash", &text_only)
+        request_body(DeepSeekModelId::Flash, &text_only)
             .get("tools")
             .is_none()
     );
@@ -160,7 +210,7 @@ fn encodes_one_assistant_message_for_the_whole_tool_batch() {
         step: 2,
         tools: Vec::new(),
     };
-    let body = request_body("deepseek-flash", &prompt);
+    let body = request_body(DeepSeekModelId::Flash, &prompt);
     let messages = body["messages"].as_array().unwrap();
     assert_eq!(messages.len(), 3);
     assert_eq!(messages[0]["role"], "assistant");
@@ -194,7 +244,7 @@ fn encodes_discovery_as_a_function_and_sends_the_new_tool_array_on_the_next_requ
         step: 1,
         tools: tools.build_router(true, &BTreeSet::new()).definitions(),
     };
-    let first = request_body("deepseek-flash", &prompt);
+    let first = request_body(DeepSeekModelId::Flash, &prompt);
     assert_eq!(first["tools"].as_array().unwrap().len(), 1);
     assert_eq!(first["tools"][0]["type"], "function");
     assert_eq!(first["tools"][0]["function"]["name"], "tool_search");
@@ -220,7 +270,7 @@ fn encodes_discovery_as_a_function_and_sends_the_new_tool_array_on_the_next_requ
     prompt.tools = tools
         .build_router(true, &BTreeSet::from(["apply_patch".to_owned()]))
         .definitions();
-    let second = request_body("deepseek-flash", &prompt);
+    let second = request_body(DeepSeekModelId::Flash, &prompt);
     assert_eq!(second["tools"][0]["function"]["name"], "apply_patch");
     assert_eq!(
         second["tools"][0]["function"]["parameters"]["required"],
@@ -265,7 +315,7 @@ fn encodes_interruption_as_system_context_after_tool_results() {
                 HistoryItem::User("Follow-up".to_owned()),
             ]),
         };
-        let body = request_body("deepseek-flash", &prompt);
+        let body = request_body(DeepSeekModelId::Flash, &prompt);
         let messages = body["messages"].as_array().unwrap();
         assert_eq!(messages[0]["content"], "Session instructions");
         assert_eq!(messages[2]["tool_calls"][0]["id"], "call-1");

@@ -23,11 +23,14 @@ pub(super) async fn submission_loop(
     let mut completion = None;
     let mut input_closed = false;
     loop {
-        if session.must_stop() {
+        if let Some(reason) = session.failure() {
             rx.close();
+            if !session.has_active_round() {
+                session.emit(Event::SessionStopped { reason }).await;
+                break;
+            }
+            session.cancel_active_after_failure();
             input_closed = true;
-            pending.clear();
-            session.cancel_active_after_storage_failure();
         }
         if !session.has_active_round() {
             if let Some((id, work)) = pending.pop_front() {
