@@ -1,67 +1,59 @@
 # mini-harness
 
-## Run with DeepSeek
+mini-harness is a Rust terminal assistant for coding with DeepSeek. It can
+inspect a workspace, edit a file and resume a saved conversation.
 
-Set `DEEPSEEK_API_KEY` in your environment, then run:
+## Install
 
-```sh
-cargo run --bin harness
-```
-
-The CLI uses `deepseek-flash` through the DeepSeek Chat Completions API.
-Each request has a 60-second timeout. Use `/cancel <round_id>` to stop the
-local request for an active round.
-
-### Workspace tools
-
-On macOS, opt in when creating a session:
+Use a recent stable Rust toolchain and a C compiler. Run this from the repository root.
 
 ```sh
-cargo run --bin harness -- --allow-tool exec_command --allow-tool apply_patch
+cargo install --path crates/cli --locked
 ```
 
-`exec_command` runs one non-interactive zsh command with a read-only workspace,
-a limited set of system inspection programs, no network, and bounded output.
-It requires a working Seatbelt launcher. `apply_patch` replaces one unique
-`old_text` match in an existing UTF-8 file and displays the committed result's
-diff. Resuming a session reuses its saved tool policy and mode. Direct declaration
-is the default. To enable discovery for a new session:
+## Start a conversation
+
+Set `DEEPSEEK_API_KEY` in your shell. In zsh, enter it at the hidden prompt.
+
+```zsh
+read -rs 'DEEPSEEK_API_KEY?DeepSeek API key: '
+echo
+export DEEPSEEK_API_KEY
+```
+
+Run `harness` in your project directory. To run from source, use
+`cargo run --locked --bin harness` at the repository root.
 
 ```sh
-cargo run --bin harness -- --tool-mode on-demand --allow-tool exec_command --allow-tool apply_patch
+harness
 ```
 
-In on-demand mode, `exec_command` is visible from the first step. The model can
-discover `apply_patch` with `tool_search` and call it starting on the next step
-of the same round.
+Type a question and press Enter. Each question queues a new round. Model
+requests use your DeepSeek account.
 
-Once all rounds have finished, switch the current session's mode in the REPL:
+## Use workspace tools
 
-```text
-/settings tool-mode on-demand
-/settings tool-mode direct
-```
-
-The change is saved before confirmation and applies from the next round.
-It does not enable additional tools. `/resume` restores the saved mode even
-if the new process starts with a different `--tool-mode`. A busy session
-rejects the change; retry after all queued rounds finish.
-
-If saving a session or cleaning up a tool fails, the REPL reports that the
-session stopped. Queued work does not run. Use `/resume <session_id>` to
-open another session, or ask a question to start a new one. Check the file
-before retrying an edit whose result could not be saved.
-
-On macOS, run the native process tests from a terminal that can launch
-Seatbelt, outside any outer command sandbox:
+On macOS, start a new session with read-only shell commands and single-file
+edits enabled. Edits apply without an additional confirmation.
 
 ```sh
-cargo test -p core tools::workspace_tests::macos_ -- --ignored
+harness --allow-tool exec_command --allow-tool apply_patch
 ```
 
-With `DEEPSEEK_API_KEY` already set in that terminal, run the paid end-to-end
-checks for direct and on-demand mode against synthetic fixtures:
+Add `--tool-mode on-demand` to let the model discover the patch tool when needed.
+Workspace tools are off by default. Use `harness --no-tools` for a new chat
+without tools. Resuming a session restores its saved permissions.
 
-```sh
-cargo test -p core live_deepseek_workspace -- --ignored --test-threads=1
-```
+## REPL commands
+
+| Command | Action |
+| --- | --- |
+| `/compact` | Summarize older turns while keeping the full transcript. |
+| `/cancel <round_id>` | Cancel the running round using its `started` ID. |
+| `/resume [session_id]` | Reopen a saved session, defaulting to the newest other session. |
+| `/settings tool-mode <direct\|on-demand>` | Change tool visibility when idle. |
+| `/delete <session_id>` | Delete a saved session other than the current one. |
+| `/quit` | Finish accepted work and exit. Ctrl-D on an empty line also works. |
+
+See [configuration](docs/configuration.md) for storage and permissions or
+[try the sample workspace](examples/README.md).

@@ -23,7 +23,8 @@ rustc-ice-*.txt
 #  option (not recommended) you can uncomment the following to ignore the entire idea folder.
 #.idea/
 
-# md
+# Local planning notes and session data
 LEARNING_PLAN.md
-ARCHITECTURE.md
-SPEC.md
+[Ss][Pp][Ee][Cc].[Mm][Dd]
+[Aa][Cc][Cc][Ee][Pp][Tt][Aa][Nn][Cc][Ee].[Mm][Dd]
+.mini-harness/
