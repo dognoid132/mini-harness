@@ -1,0 +1,1 @@
+pub const REPORT_TIMEOUT_SECS: u32 = 17;
