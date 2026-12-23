@@ -1,0 +1,17 @@
+(version 1)
+(deny default)
+; Program launch is permitted, filesystem operations still require explicit grants.
+(allow process-exec process-fork)
+(allow signal (target same-sandbox))
+(allow process-info* (target same-sandbox))
+(allow sysctl-read)
+(allow file-read* file-map-executable
+  (subpath "/System/Library") (subpath "/usr/lib")
+  (subpath "/bin") (subpath "/usr/bin"))
+(allow file-read*
+  (subpath "/usr/share") (subpath "/private/var/db/timezone")
+  (literal "/") (literal "/dev/null") (literal "/dev/urandom")
+  (literal "/dev/random") (literal "/private/etc/zshenv")
+  (literal "/private/etc/localtime") (literal "/private/etc/ssl/openssl.cnf"))
+(allow file-read-metadata (literal "/tmp") (literal "/var") (literal "/etc"))
+(allow file-write-data (require-all (literal "/dev/null") (vnode-type CHARACTER-DEVICE)))

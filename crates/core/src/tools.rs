@@ -7,7 +7,7 @@ mod execution;
 mod json_schema;
 mod tool_search;
 #[cfg(unix)]
-mod workspace;
+pub(crate) mod workspace;
 
 pub use echo::EchoTool;
 pub use execution::ToolExecutionContext;
@@ -19,6 +19,7 @@ use std::{
     future::Future,
     pin::Pin,
     sync::Arc,
+    time::Duration,
 };
 
 use crate::{
@@ -47,6 +48,10 @@ pub type ToolFuture<'a> = Pin<Box<dyn Future<Output = ToolOutput> + Send + 'a>>;
 
 pub trait Tool: Send + Sync {
     fn definition(&self) -> ToolDefinition;
+    fn timeout(&self) -> Option<Duration> {
+        None
+    }
+
     fn execute<'a>(
         &'a self,
         call: &'a ToolCall,
@@ -138,10 +143,8 @@ impl ToolRegistry {
             let workspace = std::sync::Arc::new(workspace::Workspace::open(&settings.workspace)?);
             #[cfg(target_os = "macos")]
             if exec {
-                exec_command::ExecCommand::ensure_available()?;
-                registry.register(exec_command::ExecCommand {
-                    workspace: std::sync::Arc::clone(&workspace),
-                })?;
+                let runtime = crate::exec::ExecRuntime::new(&workspace.root, &settings.exec)?;
+                registry.register(exec_command::ExecCommand { runtime })?;
             }
             if patch {
                 registry.register_with_exposure(
@@ -324,6 +327,13 @@ pub(crate) struct InvocationOutput {
 }
 
 impl RoutedTool<'_> {
+    pub(crate) fn timeout(&self) -> Option<Duration> {
+        match self {
+            Self::Tool(handler) => handler.timeout(),
+            Self::Search(_) => None,
+        }
+    }
+
     pub(crate) async fn execute(
         &self,
         call: &ToolCall,

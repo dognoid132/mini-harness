@@ -1,8 +1,8 @@
 use anyhow::Context;
 use clap::{Parser, Subcommand};
 use harness_core::{
-    Event, HarnessError, Op, RoundId, RoundOutcome, SessionHandle, SessionId, SessionSettings,
-    SessionStore, model::DeepSeekModel, tools::ToolMode,
+    Event, ExecProfile, HarnessError, Op, RoundId, RoundOutcome, SessionHandle, SessionId,
+    SessionSettings, SessionStore, model::DeepSeekModel, tools::ToolMode,
 };
 use std::{env, future::Future, path::PathBuf, sync::Arc};
 use tokio::io::{AsyncBufReadExt, BufReader};
@@ -25,6 +25,10 @@ struct Cli {
     /// Tool declaration mode for new sessions (direct or on-demand).
     #[arg(long, default_value = "direct")]
     tool_mode: ToolMode,
+
+    /// Shell policy for new sessions (read-only or offline build). Requires --allow-tool exec_command.
+    #[arg(long, default_value = "read-only")]
+    exec_profile: ExecProfile,
 }
 
 #[derive(Parser)]
@@ -44,6 +48,8 @@ enum Command {
     },
     Resume {
         session_id: Option<SessionId>,
+        #[arg(long, requires = "session_id")]
+        enable_build: bool,
     },
     Delete {
         session_id: SessionId,
@@ -62,6 +68,7 @@ async fn main() -> anyhow::Result<()> {
     let mut settings =
         SessionSettings::new(env::current_dir().context("reading the workspace path")?);
     settings.tools.mode = cli.tool_mode;
+    settings.exec.profile = cli.exec_profile;
     if cli.no_tools || !cli.allow_tool.is_empty() {
         settings.tools.allowed_tools = Some(cli.allow_tool);
     }
@@ -81,6 +88,11 @@ async fn main() -> anyhow::Result<()> {
 }
 
 fn session_model(settings: &SessionSettings) -> harness_core::Result<Arc<DeepSeekModel>> {
+    if settings.exec.profile != settings.exec.effective_profile() {
+        eprintln!(
+            "Legacy build session remains read-only. To upgrade, reopen with /resume ID --enable-build."
+        );
+    }
     DeepSeekModel::with_settings(env::var("DEEPSEEK_API_KEY").ok(), &settings.model).map(Arc::new)
 }
 
@@ -192,7 +204,7 @@ async fn run_repl(
                         }
                         None => eprintln!("No active round"),
                     },
-                    Command::Resume { session_id } => resume(slot, session_id, store).await,
+                    Command::Resume { session_id, enable_build } => resume(slot, session_id, store, enable_build).await,
                     Command::Delete { session_id } => {
                         delete_session(store, slot.as_ref().map(SessionHandle::session_id), session_id).await;
                     }
@@ -222,7 +234,12 @@ async fn delete_session(store: &SessionStore, current: Option<SessionId>, target
     }
 }
 
-async fn resume(slot: &mut Option<SessionHandle>, target: Option<SessionId>, store: &SessionStore) {
+async fn resume(
+    slot: &mut Option<SessionHandle>,
+    target: Option<SessionId>,
+    store: &SessionStore,
+    enable_build: bool,
+) {
     if let Some(session_handle) = slot.as_mut() {
         let idle = session_handle.is_idle();
         if session_request(slot, idle).await == Some(false) {
@@ -251,7 +268,12 @@ async fn resume(slot: &mut Option<SessionHandle>, target: Option<SessionId>, sto
         return;
     }
 
-    let mut new_handle = match SessionHandle::get(store.clone(), target_id, session_model).await {
+    let opened = if enable_build {
+        SessionHandle::upgrade_legacy_build(store.clone(), target_id, session_model).await
+    } else {
+        SessionHandle::get(store.clone(), target_id, session_model).await
+    };
+    let mut new_handle = match opened {
         Ok(session_handle) => session_handle,
         Err(error) => {
             eprintln!("Resume failed: {error}");

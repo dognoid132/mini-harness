@@ -1,3 +1,5 @@
+#[cfg(target_os = "macos")]
+mod build;
 mod patch_crash;
 
 use std::os::unix::fs::symlink;
@@ -21,7 +23,7 @@ async fn invoke(setup: &ToolSetup, name: &str, arguments: Value) -> ToolOutput {
         assistant_text: None,
     };
     let output = tokio::time::timeout(
-        std::time::Duration::from_secs(5),
+        std::time::Duration::from_secs(30),
         tool.execute(&call, &context),
     )
     .await;
@@ -254,6 +256,87 @@ async fn find_fixture_child(argument: &str) -> libc::pid_t {
 #[cfg(target_os = "macos")]
 #[ignore = "requires permission to launch Seatbelt outside any outer sandbox"]
 #[tokio::test]
+async fn macos_resumed_build_profile_keeps_read_only_sources_and_command_deadline() {
+    use crate::{
+        Event, ExecProfile, SessionHandle, SessionStore, ToolCallOutcome,
+        model::{ModelResponse, ScriptedModel, ToolBatch},
+    };
+    use std::{sync::Arc, time::Duration};
+
+    let temp = tempfile::tempdir().unwrap();
+    let workspace = temp.path().join("repo");
+    fs::create_dir(&workspace).unwrap();
+    let file = workspace.join("target.txt");
+    fs::write(&file, "original").unwrap();
+    let store = SessionStore::new(temp.path().join("sessions"));
+    let mut settings = configured(&workspace, &[EXEC_COMMAND]);
+    settings.exec.profile = ExecProfile::Build;
+    settings.exec.command_timeout = Some(Duration::from_secs(1));
+    let handle = SessionHandle::new(store.clone(), settings, |_| {
+        Ok(Arc::new(ScriptedModel::default()))
+    })
+    .await
+    .unwrap();
+    let id = handle.session_id();
+    handle.join().await.unwrap();
+
+    let calls = [
+        "cat target.txt",
+        "print changed > target.txt",
+        "git --version",
+        "sleep 5",
+    ]
+    .into_iter()
+    .enumerate()
+    .map(|(i, cmd)| ToolCall {
+        id: format!("call-{i}"),
+        name: EXEC_COMMAND.to_owned(),
+        arguments: json!({"cmd":cmd}).to_string(),
+        assistant_text: None,
+    })
+    .collect();
+    let model = ScriptedModel::with_responses([
+        ModelResponse::ToolCalls(ToolBatch {
+            assistant_text: None,
+            calls,
+        }),
+        ModelResponse::FinalText("done".to_owned()),
+    ]);
+    let handle = SessionHandle::get(store, id, |_| Ok(Arc::new(model)))
+        .await
+        .unwrap();
+    handle
+        .submit_round("execute".to_owned())
+        .await
+        .unwrap()
+        .unwrap();
+    let mut outcomes = Vec::new();
+    tokio::time::timeout(
+        Duration::from_secs(8),
+        handle.join_with_events(|event| {
+            if let Event::ToolFinished { outcome, .. } = event {
+                outcomes.push(outcome);
+            }
+        }),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(
+        outcomes,
+        [
+            ToolCallOutcome::Succeeded,
+            ToolCallOutcome::Failed,
+            ToolCallOutcome::Succeeded,
+            ToolCallOutcome::TimedOut,
+        ]
+    );
+    assert_eq!(fs::read_to_string(file).unwrap(), "original");
+}
+
+#[cfg(target_os = "macos")]
+#[ignore = "requires permission to launch Seatbelt outside any outer sandbox"]
+#[tokio::test]
 async fn macos_round_timeout_and_cancel_reap_the_child_before_the_next_round() {
     use crate::{
         Event, Op, RoundOutcome, SessionHandle, SessionStore, ToolCallOutcome,
@@ -261,7 +344,7 @@ async fn macos_round_timeout_and_cancel_reap_the_child_before_the_next_round() {
     };
     use std::{sync::Arc, time::Duration};
 
-    for cancel in [false, true] {
+    for (cargo, cancel) in [(false, false), (false, true), (true, false), (true, true)] {
         let temp = tempfile::tempdir().unwrap();
         let workspace = temp.path().join("repo");
         fs::create_dir(&workspace).unwrap();
@@ -269,10 +352,28 @@ async fn macos_round_timeout_and_cancel_reap_the_child_before_the_next_round() {
         let mut settings = configured(&workspace, &[EXEC_COMMAND]);
         settings.execution.tool_timeout = Duration::from_secs(4);
         let argument = if cancel { "69.72139" } else { "68.72139" };
+        let cmd = if cargo {
+            settings.exec.profile = crate::ExecProfile::Build;
+            build::fixture(&workspace);
+            fs::write(
+                workspace.join("build.rs"),
+                format!(
+                    r#"
+                fn main() {{
+                    std::process::Command::new("/bin/sleep").arg("{argument}").status().unwrap();
+                }}
+            "#
+                ),
+            )
+            .unwrap();
+            "exec cargo check --frozen".to_owned()
+        } else {
+            format!("sleep {argument} & wait")
+        };
         let call = ToolCall {
             id: "fixture-call".to_owned(),
             name: EXEC_COMMAND.to_owned(),
-            arguments: json!({"cmd": format!("sleep {argument} & wait")}).to_string(),
+            arguments: json!({"cmd": cmd}).to_string(),
             assistant_text: None,
         };
         // Each round starts a new model step counter, so use a response queue across rounds.
@@ -295,6 +396,11 @@ async fn macos_round_timeout_and_cancel_reap_the_child_before_the_next_round() {
             .unwrap()
             .unwrap();
         let pid = find_fixture_child(argument).await;
+        // The group leader is the shell or Cargo. Both it and the build child
+        // must be gone when the terminal event is published.
+        // SAFETY: getpgid queries the existing fixture PID and cannot signal it.
+        let leader = unsafe { libc::getpgid(pid) };
+        assert!(leader > 1);
         if cancel {
             handle
                 .submit_op(Op::Cancel {
@@ -322,6 +428,7 @@ async fn macos_round_timeout_and_cancel_reap_the_child_before_the_next_round() {
                             (true, RoundOutcome::Cancelled) | (false, RoundOutcome::Completed(_))
                         ));
                         wait_until_reaped(pid).await;
+                        wait_until_reaped(leader).await;
                         assert!(result_seen);
                         completed = true;
                     }

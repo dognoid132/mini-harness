@@ -17,6 +17,7 @@ enum Fault {
     MissingWorkspace,
     WorkspaceIsFile,
     BrokenSettings,
+    UnknownExecProfile,
     BrokenHistory,
     UnknownTool,
     Locked,
@@ -80,6 +81,13 @@ async fn inject(
                 .unwrap();
             "invalid session data:".into()
         }
+        Fault::UnknownExecProfile => {
+            db.execute(
+                "UPDATE sessions SET settings = json_set(settings, '$.exec.profile', 'unknown') WHERE id = ?1",
+                [&id],
+            ).unwrap();
+            "invalid session data:".into()
+        }
         Fault::UnknownTool => {
             db.execute(
                 "UPDATE sessions SET settings = json_set(settings, '$.tools.allowed_tools',
@@ -129,7 +137,7 @@ async fn repair(fault: Fault, db: &Connection, workspace: &Path, owner: Option<S
             fs::remove_file(workspace).unwrap();
             fs::create_dir(workspace).unwrap();
         }
-        Fault::BrokenSettings | Fault::UnknownTool => {
+        Fault::BrokenSettings | Fault::UnknownExecProfile | Fault::UnknownTool => {
             db.execute_batch(
                 "UPDATE sessions SET settings = saved.settings
                 FROM saved_sessions AS saved WHERE sessions.id = saved.id",
@@ -305,6 +313,11 @@ async fn workspace_is_a_file() {
 #[tokio::test]
 async fn malformed_settings() {
     verify(Fault::BrokenSettings).await;
+}
+
+#[tokio::test]
+async fn unknown_exec_profile() {
+    verify(Fault::UnknownExecProfile).await;
 }
 
 #[tokio::test]

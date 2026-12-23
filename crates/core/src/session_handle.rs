@@ -71,7 +71,32 @@ impl SessionHandle {
         id: SessionId,
         model: impl FnOnce(&SessionSettings) -> Result<Arc<M>>,
     ) -> Result<Self> {
-        Self::open(store, SessionStart::Resume(id), model).await
+        Self::open(
+            store,
+            SessionStart::Resume {
+                id,
+                upgrade_build: false,
+            },
+            model,
+        )
+        .await
+    }
+
+    /// Explicit user opt-in for a saved pre-build profile. Never used by ordinary resume.
+    pub async fn upgrade_legacy_build<M: Model + 'static>(
+        store: SessionStore,
+        id: SessionId,
+        model: impl FnOnce(&SessionSettings) -> Result<Arc<M>>,
+    ) -> Result<Self> {
+        Self::open(
+            store,
+            SessionStart::Resume {
+                id,
+                upgrade_build: true,
+            },
+            model,
+        )
+        .await
     }
 
     pub fn is_idle(&self) -> impl Future<Output = Result<bool>> + use<> {

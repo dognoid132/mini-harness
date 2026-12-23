@@ -84,6 +84,74 @@ impl Default for ExecutionLimits {
     }
 }
 
+/// Requested profile. Use ExecSettings::effective_profile before granting access.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ExecProfile {
+    #[default]
+    ReadOnly,
+    Build,
+}
+
+impl std::str::FromStr for ExecProfile {
+    type Err = &'static str;
+
+    fn from_str(value: &str) -> std::result::Result<Self, Self::Err> {
+        match value {
+            "read-only" => Ok(Self::ReadOnly),
+            "build" => Ok(Self::Build),
+            _ => Err("exec profile must be read-only or build"),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+enum PolicyVersion {
+    #[default]
+    Legacy,
+    BuildV1,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExecSettings {
+    pub profile: ExecProfile,
+    #[serde(default)]
+    policy_version: PolicyVersion,
+    /// Inherit the session's tool timeout unless a command deadline was configured.
+    pub command_timeout: Option<Duration>,
+}
+
+impl Default for ExecSettings {
+    fn default() -> Self {
+        Self {
+            profile: ExecProfile::ReadOnly,
+            policy_version: PolicyVersion::BuildV1,
+            command_timeout: None,
+        }
+    }
+}
+
+impl ExecSettings {
+    pub fn effective_profile(&self) -> ExecProfile {
+        match self.policy_version {
+            PolicyVersion::Legacy => ExecProfile::ReadOnly,
+            PolicyVersion::BuildV1 => self.profile,
+        }
+    }
+
+    pub(crate) fn upgrade_legacy_build(&mut self) -> Result<()> {
+        if self.profile != ExecProfile::Build || self.policy_version != PolicyVersion::Legacy {
+            return Err(HarnessError::InvalidSessionSettings(
+                "only a legacy build session can be upgraded",
+            ));
+        }
+        self.policy_version = PolicyVersion::BuildV1;
+        Ok(())
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionSettings {
     pub workspace: PathBuf,
@@ -95,6 +163,8 @@ pub struct SessionSettings {
     pub context: ContextLimits,
     #[serde(default)]
     pub execution: ExecutionLimits,
+    #[serde(default)]
+    pub exec: ExecSettings,
 }
 
 impl SessionSettings {
@@ -111,6 +181,7 @@ impl SessionSettings {
             max_steps: 8,
             context: ContextLimits::default(),
             execution: ExecutionLimits::default(),
+            exec: ExecSettings::default(),
         }
     }
 
@@ -121,6 +192,11 @@ impl SessionSettings {
             ));
         }
         self.model.validate()?;
+        if self.exec.command_timeout == Some(Duration::ZERO) {
+            return Err(HarnessError::InvalidSessionSettings(
+                "command timeout must be positive",
+            ));
+        }
         if self.max_steps == 0 {
             return Err(HarnessError::InvalidSessionSettings(
                 "step limit must be positive",

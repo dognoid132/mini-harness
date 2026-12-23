@@ -123,10 +123,11 @@ pub(crate) async fn run_step(
             })
             .await;
 
+        let timeout = handler.timeout().unwrap_or(execution.tool_timeout);
         let result = tokio::select! {
             biased;
             _ = context.cancellation.cancelled() => None,
-            result = tokio::time::timeout(execution.tool_timeout, handler.execute(&call, &tool)) => Some(result),
+            result = tokio::time::timeout(timeout, handler.execute(&call, &tool)) => Some(result),
         };
         context
             .tool_scope

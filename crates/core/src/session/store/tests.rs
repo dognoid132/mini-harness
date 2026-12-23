@@ -38,6 +38,35 @@ fn tool_call() -> ToolCall {
 }
 
 #[tokio::test]
+async fn pre_exec_sessions_keep_their_existing_tool_deadline_and_read_only_profile() {
+    let (directory, store, mut settings) = fixture();
+    settings.execution.tool_timeout = Duration::from_secs(13);
+    let id = store.create(settings.clone()).await.unwrap().writer.id();
+    let db = Connection::open(directory.path().join(DATABASE_NAME)).unwrap();
+    db.execute(
+        "UPDATE sessions SET settings = json_remove(settings, '$.exec')",
+        [],
+    )
+    .unwrap();
+    let loaded = store.load(id).await.unwrap();
+    assert_eq!(loaded.settings.exec.profile, crate::ExecProfile::ReadOnly);
+    assert_eq!(loaded.settings.exec.command_timeout, None);
+    assert_eq!(loaded.settings, settings);
+}
+
+#[test]
+fn zero_command_timeout_is_invalid() {
+    let (_, _, mut settings) = fixture();
+    settings.exec.command_timeout = Some(Duration::ZERO);
+    assert!(matches!(
+        settings.validate(),
+        Err(HarnessError::InvalidSessionSettings(
+            "command timeout must be positive"
+        ))
+    ));
+}
+
+#[tokio::test]
 async fn cloned_store_respects_writer_lock_and_latest_exclusion() {
     let (_directory, store, settings) = fixture();
     let other = store.clone();

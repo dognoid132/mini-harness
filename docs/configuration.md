@@ -38,6 +38,8 @@ and leaves existing records in place.
 | --- | --- |
 | None | Only `echo` is enabled. It returns the supplied text. |
 | `--no-tools` | Disable all tools. Conflicts with `--allow-tool`. |
+| `--exec-profile read-only` | Use the default read-only shell policy. This does not enable `exec_command`. |
+| `--exec-profile build` | Allow offline development commands and project code in Seatbelt. Still requires `--allow-tool exec_command`. |
 | `--allow-tool NAME` | Specify the entire allowlist. Repeat the flag for each tool, including `echo` if wanted. |
 | `--tool-mode direct` | Declare all enabled tools immediately. This is the default. |
 | `--tool-mode on-demand` | Declare direct tools immediately. If `apply_patch` is enabled, expose `tool_search` to discover it. |
@@ -59,8 +61,8 @@ allowlist stays the same. A model without tool support sees no tools.
 - **`exec_command`** runs one non-interactive zsh command on macOS. It requires
   `/usr/bin/sandbox-exec` and permission to launch Seatbelt. If isolation fails,
   the command fails. The workspace is read-only and network access is denied.
-  Use a relative working directory and approved utilities such as `find`,
-  `grep` and `cat`. The [profile](../crates/core/src/tools/exec_command.sb)
+  Use a relative working directory. The default profile permits utilities such as `find`,
+  `grep` and `cat`. The [profile](../crates/core/src/sandbox/seatbelt.sbpl)
   lists the executable paths. Commands are limited to 8 KiB. Captured stdout
   and stderr are each limited to 8 KiB.
 - **`apply_patch`** on Unix replaces one unique, nonempty text match in an
@@ -70,6 +72,39 @@ allowlist stays the same. A model without tool support sees no tools.
   and the unified diff are limited to 16 KiB. The file is replaced atomically.
   **Enabling this tool authorizes edits without a separate confirmation.**
   Review the displayed diff and check the file before retrying a failed edit.
+
+### Offline builds on macOS
+
+```sh
+harness --allow-tool exec_command --exec-profile build
+```
+
+This enables running programs, including project build scripts, procedural
+macros and tests. Use a project directory without secrets. The model can see
+command output. The shell cannot modify the repository or `.git`. Enable
+`apply_patch` separately if the assistant should edit files.
+
+- Install stable Rust using rustup or Homebrew and the Apple Command Line Tools
+  or Xcode. Build mode selects the Rust binaries and Apple's Git and SDK
+  directly. It does not load login shell paths or project rustup overrides.
+- Try `git status`, `git diff`, `git log -1`, `cargo check --frozen` and
+  `cargo test --frozen`. Prepare the workspace root's `Cargo.lock` and fetch
+  dependencies yourself in a trusted checkout before opening the session.
+  The first command copies matching locally cached crates.io sparse index
+  entries and archives into a private Cargo home. Git dependencies and
+  private registries need vendored sources. Missing dependencies fail offline.
+- Only the session's temporary home, cache, build output and scratch space
+  are writable. Network connections, including localhost, are denied.
+  The shell cannot read the session database, `.mini-harness`, `.ssh`,
+  `.env` files or Cargo credentials. Build scripts that scan protected
+  directories may fail. Scope their input files or use a separate project
+  directory. Projects that need to write source files or update a lockfile
+  must do that outside the shell tool.
+- Reopening a session resolves the local tools again and starts with fresh
+  build storage. Old build requests saved before offline execution was
+  supported remain read-only. To explicitly upgrade one, use
+  `/resume <session_id> --enable-build` from another session or a fresh REPL.
+  This persists the upgrade without adding tools to the allowlist.
 
 ## Work with sessions
 
@@ -124,6 +159,11 @@ recognizes the saved names `deepseek-flash` and `deepseek-v4-pro`.
 | Summary reserve | 1,024 tokens |
 | Safety margin | 256 tokens |
 | Recent completed rounds protected from compaction | 2 |
+
+Sessions save the requested execution profile and an optional Core-level
+`exec.command_timeout` override. Without an override, `exec_command` inherits
+the session's tool timeout. Older sessions retain their previous timeout and
+use the read-only profile. Resuming ignores the new process's profile flag.
 
 The smaller of the session and model windows applies. With the defaults, the
 estimated input limit is **30,464** for chat and **31,488** for summarization.

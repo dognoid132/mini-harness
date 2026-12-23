@@ -73,8 +73,15 @@ Core 的 SessionHandle / 命令与事件
 1. 创建或恢复 Session 时，Core 按有效配置用显式条件选择内置 Rust handler。每个内置 handler 提供一份 Rust 工具定义，包含稳定工具名、描述和类型化的参数 `JsonSchema`。Schema 先覆盖内置工具实际使用的参数结构。注册时检查名称唯一及声明中的约束是否一致，handler 校验实际调用参数。
 2. ToolRegistry 在内存中按稳定工具名保存定义和 handler。ToolRouter 每步根据模型能力和会话策略生成稳定顺序的工具声明。调用先通过同一步的可见性检查，再由 ToolRegistry 按名称精确派发。
 3. 直接模式声明策略允许的工具，纯文本模式只发送文本请求。按需模式先声明直接工具，并在存在符合策略的延迟候选项时声明 `tool_search`。搜索只匹配当步候选项，按原 `call_id` 回填限量结果。整批提交后将命中项加入当前 Round 的发现集合，同批调用继续使用原视图。DeepSeek Chat Completions 在下一请求发送更新后的完整工具列表。新 Round 从空集合开始，包括恢复会话后的首轮。
-4. 默认只启用 `echo`。工作区工具由会话配置显式启用。`exec_command` 仅在 macOS 运行，校验相对工作目录后，以最小环境经 Seatbelt 启动非交互 zsh，支持有限的系统读取与搜索程序，默认拒绝文件写入和网络访问。`apply_patch` 逐级打开目录并拒绝符号链接，仅对已有 UTF-8 文件做一次唯一匹配的精确替换。写前登记意图，应用后将实际 diff 随结果提交并显示。结果未落盘的修改在恢复时需要人工核实，恢复不会主动执行旧请求。
+4. 默认只启用 `echo`。工作区工具由会话配置显式启用。`exec_command` 仅在 macOS 运行，校验相对工作目录后，以最小环境经 Seatbelt 启动非交互 zsh，默认限于检查工具，Build 允许离线开发命令，两者都禁止 Shell 写入仓库和联网。`apply_patch` 逐级打开目录并拒绝符号链接，仅对已有 UTF-8 文件做一次唯一匹配的精确替换。写前登记意图，应用后将实际 diff 随结果提交并显示。结果未落盘的修改在恢复时需要人工核实，恢复不会主动执行旧请求。
 5. 命令执行器在启动前登记清理入口，独立持有进程组和输出读端。stdout 和 stderr 分别限量收集并继续排空。正常退出、超时或取消都在回收组长前终止其进程组，并等待管道关闭。执行任务被强停后，supervisor 仍能等待清理。清理或终态提交失败时停止调度。
+
+### macOS 执行路径
+
+- Session 初始化时根据已保存的权限版本解析有效 Profile。旧 Build 必须由用户按 ID 授权升级。工具和模型组装成功后才提交新版本，保存失败不切换会话。CLI 仅传递选择。
+- `ExecPolicy` 校验命令和相对目录，生成读写根、排除路径、程序与网络策略。`SandboxManager` 以参数传递路径，Seatbelt 在系统调用层限制资源。隔离失败不回退。工具声明同步反映有效权限。
+- Build 会话从本机选取 Rust、Git、SDK 和链接工具。独立工作目录存放缓存、临时 HOME 和编译产物。首条命令执行前在阻塞线程按根 Cargo.lock 导入可用的 crates.io 依赖，此后宿主不再向该缓存写入。恢复时重新创建运行环境。
+- `ExecRuntime` 组装进程，Sampling 统一控制超时。Build 每次调用附带独立的 Seatbelt 文件访问标记。进程组收尾后检查本用户的新进程，核验标记、对照文件与进程出生时间，再清理已脱组的子进程。超时或取消后，清理完成才能提交终态。
 
 ## 终态与退出
 
@@ -87,6 +94,14 @@ Core 的 SessionHandle / 命令与事件
 - **新增工具**时，实现 [Tool](crates/core/src/tools.rs) 的 `definition` 和 `execute`，在 `ToolRegistry::builtins` 按配置注册，选择直接或延迟声明。参考 [echo](crates/core/src/tools/echo.rs) 的类型化参数定义。无需在 Round 或 Sampling 中按工具名分支。
 - **接入模型**时，实现 [Model](crates/core/src/model.rs) 的生成、能力与输入估算接口，在 adapter 内解析已保存的设置。通过 [CLI 的 session_model](crates/cli/src/main.rs) 组装实例。普通对话与压缩都通过 [request_model](crates/core/src/model/request.rs) 调用。
 - **替换存储**时，在 [session/store](crates/core/src/session/store.rs) 内实现 `StoreBackend` 和 `StoreWriter`，复用[契约测试](crates/core/src/session/store/contract_tests.rs) 检查写入顺序、原子性和恢复结果。
+
+## 后续架构边界（规划中）
+
+当前实现止于 C3。以下扩展沿用 Session、Round、Sampling 和工具路由的现有分工。
+
+- **C4–C6** 执行层负责输出限额和失败分类。工具路由核对可见性，审批层在实际副作用前检查授权。CLI 通过 Event 接收审批请求，通过 ClientOp 回传决定。Session actor 等待期间仍能处理取消与退出。补丁模块负责生成、校验和应用变更计划。
+- **D1–D3** 模型 adapter 解码增量，Sampling 组装完整响应并维持工具批次的提交边界。ContextManager 判断预算与可压缩历史，Round 在步骤间协调压缩和补充指令，避免把内部操作排到自身后面。已提交历史仍是恢复依据。
+- **E1–E3** MCP adapter 将外部工具接入现有 Registry、Router 和审批流程。诊断记录按 Session、Round 和调用 ID 关联，避免记录凭证与原始项目内容。端到端验收复用真实 REPL 与可控测试夹具。
 
 ## 开发命令
 
@@ -102,13 +117,14 @@ cargo build --release --locked
 在允许启动 Seatbelt 的 macOS 终端，可单独运行进程隔离与回收测试。
 
 ```sh
-cargo test -p core tools::workspace_tests::macos_ -- --ignored
+cargo test -p core --locked macos_ -- --ignored --test-threads=1
 ```
 
-下面的测试还需要 `DEEPSEEK_API_KEY`，会产生真实 API 费用。两个模式都在临时工作区中运行。手动演示见[示例工作区](examples/README.md)。
+下面的测试还需要 `DEEPSEEK_API_KEY`，会产生真实 API 费用。直接声明、按需发现和离线构建均在临时工作区中验证。手动演示见[示例工作区](examples/README.md)。
 
 ```sh
-cargo test -p core live_deepseek_workspace -- --ignored --test-threads=1
+cargo test -p core --locked live_deepseek_workspace -- --ignored --test-threads=1
+cargo test -p core --locked c3_live_deepseek_build -- --ignored --nocapture
 ```
 
 ## 源码对照

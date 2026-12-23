@@ -409,6 +409,8 @@ async fn conversation(store: SessionStore, root: &Path) -> (Vec<String>, Vec<ser
     });
     let mut settings = SessionSettings::new(root.to_owned());
     settings.instructions = Some("Answer briefly".to_owned());
+    settings.exec.profile = crate::ExecProfile::Build;
+    settings.exec.command_timeout = Some(Duration::from_secs(17));
     let mut handle = SessionHandle::new(store.clone(), settings.clone(), |_| Ok(model.clone()))
         .await
         .unwrap();
