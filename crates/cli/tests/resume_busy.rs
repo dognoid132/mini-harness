@@ -39,12 +39,12 @@ async fn resume_rejects_busy_session_and_succeeds_when_idle() {
         model.entered.notified().await;
         let mut slot = Some(handle);
 
-        resume(&mut slot, Some(target), &store).await;
+        resume(&mut slot, Some(target), &store, false).await;
         let active = slot.as_ref().unwrap();
         assert_eq!(active.session_id(), current);
         let second = active.submit_round("queued".into()).await.unwrap().unwrap();
         // The only other session is the target of a bare /resume.
-        resume(&mut slot, None, &store).await;
+        resume(&mut slot, None, &store, false).await;
         let active = slot.as_mut().unwrap();
         assert_eq!(active.session_id(), current);
         assert!(!active.is_idle().await.unwrap());
@@ -59,7 +59,7 @@ async fn resume_rejects_busy_session_and_succeeds_when_idle() {
             }
         }
         assert!(active.is_idle().await.unwrap());
-        resume(&mut slot, Some(target), &store).await;
+        resume(&mut slot, Some(target), &store, false).await;
         let resumed = slot.unwrap();
         assert_eq!(resumed.session_id(), target);
         shutdown_session(resumed).await.unwrap();

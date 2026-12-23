@@ -98,7 +98,7 @@ fn process_write<T>(
 
 pub(crate) enum SessionStart {
     New(Box<SessionSettings>),
-    Resume(SessionId),
+    Resume { id: SessionId, upgrade_build: bool },
 }
 
 pub(crate) struct SessionSpawnArgs<F> {
@@ -133,9 +133,19 @@ impl Session {
                 let services = services(&settings)?;
                 (store.create(*settings).await?, services)
             }
-            SessionStart::Resume(id) => {
-                let stored = store.load(id).await?;
+            SessionStart::Resume { id, upgrade_build } => {
+                let mut stored = store.load(id).await?;
+                if upgrade_build {
+                    stored.settings.exec.upgrade_legacy_build()?;
+                }
                 let services = services(&stored.settings)?;
+                if upgrade_build {
+                    stored = tokio::task::spawn_blocking(move || -> Result<_> {
+                        stored.writer.save_settings(&stored.settings)?;
+                        Ok(stored)
+                    })
+                    .await??;
+                }
                 (stored, services)
             }
         };

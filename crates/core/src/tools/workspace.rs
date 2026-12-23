@@ -28,7 +28,7 @@ impl Workspace {
     }
 }
 
-pub(super) fn relative_components(path: &Path) -> io::Result<Vec<&OsStr>> {
+pub(crate) fn relative_components(path: &Path) -> io::Result<Vec<&OsStr>> {
     path.components()
         .filter_map(|part| match part {
             Component::CurDir => None,
